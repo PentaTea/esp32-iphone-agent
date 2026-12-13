@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Only for `build.sh --entitlement`: Apple's iOS 27 sample declares this; a free team may not be able to provision it. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.screen-recording</key>
+	<true/>
+</dict>
+</plist>
