@@ -3,8 +3,10 @@ import ImageIO
 
 /// The endpoint the fast loop calls: any OpenAI-compatible chat API with tool calls (e.g. Cerebras serving
 /// inkling-2-small, whose pixel coordinates are exact). Taken from Settings › Model when the run starts.
+/// `locateKey`: a Manina key (Settings › Fast loop); with it a tap names its target and Locate finds it.
 struct FastModel {
     let baseURL: String, apiKey: String, model: String
+    var locateKey = ""
 }
 
 /// A JSON object as JSONSerialization reads and writes it.
@@ -37,8 +39,12 @@ extension AgentLoop {
         let began = now()
         var totals = (shot: 0.0, model: 0.0, act: 0.0, settle: 0.0)
         let numbered = await ScreenElements.ready()
-        DebugLog.write(numbered ? "fast: each screen goes as its numbered elements and a \(ScreenElements.longSide) px screenshot"
-                                : "fast: no element detector, so each screen goes as the full screenshot")
+        let located = !m.locateKey.isEmpty  // taps name their target and Manina's Locate finds it (Locate)
+        if located { Locate.warm() }
+        DebugLog.write(located ? "fast: each screen goes as a screenshot; taps name their target, found by Manina's Locate"
+                               + (numbered ? " (the screen is still read here, for the on-screen keyboard)" : "")
+                       : numbered ? "fast: each screen goes as its numbered elements and a \(ScreenElements.longSide) px screenshot"
+                                  : "fast: no element detector, so each screen goes as the full screenshot")
         var pointer: CGPoint?  // where the last action left the mouse pointer, as a fraction of the screen
         let ahead = ReadAhead()  // reads the frames that come while an action's result settles
         defer { ahead.stop() }
@@ -53,24 +59,27 @@ extension AgentLoop {
             var elements: [ScreenElement] = [], space = (w, h)  // the pixels the model's x, y are in
             var parts: [FastJSON] = [["type": "text", "text": "Step \(step). Current screen:"]]
             var bytes = jpeg.count, screenFile: Data?
+            var picture: (jpeg: Data, width: Int, height: Int)?  // the screen as Locate takes it
             var read = numbered ? await ahead.take(jpeg) : nil
             let early = read != nil
             if numbered, read == nil, let image = ScreenElements.image(jpeg) { read = await ScreenElements.read(image, pointer: pointer) }
             if let read, let small = ScreenElements.small(jpeg) {
                 elements = read.elements; space = (small.width, small.height); bytes = small.jpeg.count
                 screenFile = read.json(frame: (w, h), sent: space, early: early)
-                let list = ScreenElements.listing(elements, frame: CGSize(width: w, height: h),
-                                                  sent: CGSize(width: small.width, height: small.height))
-                parts += [["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + small.jpeg.base64EncodedString()]],
-                          ["type": "text", "text": "Elements (number, text or icon/img, center x,y):\n" + list]]
+                let list = located ? "" : ScreenElements.listing(elements, frame: CGSize(width: w, height: h),
+                                                                 sent: CGSize(width: small.width, height: small.height))
+                parts.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + small.jpeg.base64EncodedString()]])
+                if !located { parts.append(["type": "text", "text": "Elements (number, text or icon/img, center x,y):\n" + list]) }
+                if located { picture = small.width == Locate.width ? small : Locate.picture(jpeg, frame: (w, h)) }
                 DebugLog.write(String(format: "fast step %d screen%@: %@; sent %dx%d %.0f KB and a %d B list", step,
                                       early ? " (read while it settled)" : "", read.note,
                                       small.width, small.height, Double(small.jpeg.count) / 1024, list.utf8.count))
             } else {
                 parts.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + jpeg.base64EncodedString()]])
+                if located { picture = Locate.picture(jpeg, frame: (w, h)) }
             }
-            let key = "\(space.0)x\(space.1) \(!elements.isEmpty)"
-            if key != toolsFor { tools = Self.fastTools(space.0, space.1, numbered: !elements.isEmpty); toolsFor = key }
+            let key = "\(space.0)x\(space.1) \(!elements.isEmpty) \(located)"
+            if key != toolsFor { tools = Self.fastTools(space.0, space.1, numbered: !elements.isEmpty, located: located); toolsFor = key }
             Self.dropOld(&messages)
             messages.append(["role": "user", "content": parts])
             let shot = now() - t0
@@ -89,6 +98,15 @@ extension AgentLoop {
             var acted = 0
             let calls = msg["tool_calls"] as? [[String: Any]] ?? []
             if calls.isEmpty { messages.append(["role": "user", "content": "Use a tool: phone or done."]) }
+            // every target of this step's taps, looked up at once on the screen the model saw
+            if located, picture == nil { throw FastError(message: "could not make the screenshot Manina's Locate looks at") }
+            let finder = located ? picture.map { Locate.Finder(picture: $0, key: m.locateKey) } : nil
+            finder?.start(calls.flatMap { call -> [String] in
+                let fn = call["function"] as? [String: Any] ?? [:]
+                let args = (fn["arguments"] as? String).flatMap { $0.data(using: .utf8) }
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                return (args["actions"] as? [[String: Any]] ?? []).compactMap { $0["target"] as? String }
+            })
             for call in calls {
                 let id = call["id"] as? String ?? ""
                 let fn = call["function"] as? [String: Any] ?? [:]
@@ -108,8 +126,9 @@ extension AgentLoop {
                             if let f = screen.frame, let size = Self.pixelSize(f), let image = ScreenElements.image(f),
                                let r = await ScreenElements.read(image, pointer: pointer) { on = (r.elements, size) }
                         }
-                        let (ok, out, at) = await fastAct(a, phone: phone, w: space.0, h: space.1, elements: on.elements,
-                                                          frame: on.frame, think: think, shot: acted == 0 ? jpeg : nil)
+                        let (ok, out, at) = try await fastAct(a, phone: phone, w: space.0, h: space.1, elements: on.elements,
+                                                              frame: on.frame, finder: finder, think: think,
+                                                              shot: acted == 0 ? jpeg : nil)
                         ended = now()
                         acted += 1
                         if let at { pointer = at }
@@ -152,16 +171,29 @@ extension AgentLoop {
 
     /// One action from the model on the phone: x, y in the pixels of the screenshot it was sent (`w`, `h`), or, for a
     /// tap or long press, `box`, the number of one of `elements` (pixels of the full frame, `frame`), whose center it
-    /// goes to. Returns whether it went out, a note, and where it left the pointer (a fraction of the screen).
+    /// goes to, or `target`, what to tap in words, which `finder` (Manina's Locate) finds. Returns whether it went out,
+    /// a note, and where it left the pointer (a fraction of the screen). Throws only what ends the run: Locate refused.
     private func fastAct(_ a: [String: Any], phone: Gestures, w: Int, h: Int, elements: [ScreenElement], frame: (Int, Int),
-                         think: String, shot: Data?) async -> (Bool, String, CGPoint?) {
+                         finder: Locate.Finder?, think: String, shot: Data?) async throws -> (Bool, String, CGPoint?) {
         let fx = { (k: String) in ((a[k] as? NSNumber)?.doubleValue ?? 0) / Double(w) }
         let fy = { (k: String) in ((a[k] as? NSNumber)?.doubleValue ?? 0) / Double(h) }
         let type = a["type"] as? String ?? ""
         var step: JObject = ["action": .str(type), "reason": .str(String(think.prefix(300)))]
         var note = ""
-        // where a tap or long press goes: the named element's center, else x, y
-        func spot() -> (Double, Double) {
+        // where a tap or long press goes: where Locate finds the named target (nil: not on screen), the named
+        // element's center, else x, y
+        func spot() async throws -> (Double, Double)? {
+            if let finder, let target = a["target"] as? String, !target.isEmpty {
+                let t = now()
+                let hit = try await finder.find(target)
+                step["target"] = .str(target)
+                step["located"] = .str(hit.note)
+                DebugLog.write(String(format: "fast locate \"%@\": %@ (%@), waited %.2f s", target,
+                                      hit.point.map { String(format: "%.3f, %.3f", $0.x, $0.y) } ?? "not on screen", hit.note, now() - t))
+                guard let p = hit.point else { return nil }
+                note = "on \"\(target)\""
+                return (Double(p.x), Double(p.y))
+            }
             guard let n = (a["box"] as? NSNumber)?.intValue else { return (fx("x"), fy("y")) }
             guard let e = elements.first(where: { $0.id == n }) else {
                 note = "there is no element \(n); went to x, y"
@@ -174,14 +206,23 @@ extension AgentLoop {
         do {
             var at: CGPoint?
             switch type {
-            case "tap":
-                let (x, y) = spot()
+            case "tap", "longpress":
+                // with Locate a tap names its target: the model's own x, y hit 25 of 34 labeled targets, Locate all 18
+                // it was given (2026-12-14); and 2 of 14 replayed hard steps tapped by x, y with the tool saying not to
+                if finder != nil, (a["target"] as? String ?? "").isEmpty {
+                    let why = "name the target (target): x and y are for swipes"
+                    step["result"] = .str(why)
+                    record(shot, step)
+                    return (false, why, nil)
+                }
+                guard let (x, y) = try await spot() else {
+                    let why = "not on screen: \(a["target"] as? String ?? "")"
+                    step["result"] = .str(why)
+                    record(shot, step)
+                    return (false, why, nil)
+                }
                 step["x"] = .num(x); step["y"] = .num(y)
-                try await phone.tap(x, y, aim: false)
-                at = CGPoint(x: x, y: y)
-            case "longpress":
-                let (x, y) = spot()
-                try await phone.longPress(x, y)
+                if type == "tap" { try await phone.tap(x, y, aim: false) } else { try await phone.longPress(x, y) }
                 at = CGPoint(x: x, y: y)
             case "swipe":
                 try await phone.swipe(fx("x"), fy("y"), fx("x2"), fy("y2"), hold: !(a["flick"] as? Bool ?? false))
@@ -239,6 +280,8 @@ extension AgentLoop {
             }
             record(shot, step)
             return (true, note, at)
+        } catch let error as Locate.ServiceError {
+            throw error
         } catch {
             return (false, String(error.localizedDescription.prefix(200)), nil)
         }
@@ -270,9 +313,11 @@ extension AgentLoop {
         for i in messages.indices where messages[i]["role"] as? String == "assistant" { messages[i]["reasoning"] = nil }
     }
 
-    /// The tools, x, y in a `w` x `h` screenshot. `numbered`: each screen comes with its numbered elements, and a tap
-    /// or long press names one (`box`); the description is then shorter (no pointer dot or coordinate advice).
-    static func fastTools(_ w: Int, _ h: Int, numbered: Bool = false) -> [FastJSON] {
+    /// The tools, x, y in a `w` x `h` screenshot. `numbered`: the screen was read (elements), so type taps the
+    /// on-screen keyboard, and each screen comes with its numbered elements, and a tap or long press names one (`box`);
+    /// the description is then shorter (no pointer dot or coordinate advice). `located`: no list; a tap or long press
+    /// names its target in words (`target`), which Manina's Locate finds.
+    static func fastTools(_ w: Int, _ h: Int, numbered: Bool = false, located: Bool = false) -> [FastJSON] {
         let point: FastJSON = ["type": "number"]
         let string = { (d: String) -> FastJSON in ["type": "string", "description": d] }
         let kinds = ["tap", "longpress", "swipe", "type", "key", "home", "open", "switcher", "wait"]
@@ -291,7 +336,9 @@ extension AgentLoop {
             "flick": ["type": "boolean", "description": "for swipe: let go while still moving"] as FastJSON,
             "keys": string("for key: e.g. enter, esc, backspace, cmd+a"),
             "ms": ["type": "integer"] as FastJSON]
-        if numbered {
+        if located {
+            fields["target"] = string("for tap and longpress: the one thing to tap, by its text or its look and where it is")
+        } else if numbered {
             fields["box"] = ["type": "integer", "description": "for tap and longpress: the element's number"] as FastJSON
         }
         let action: FastJSON = ["type": "object", "required": ["type"], "properties": fields]
@@ -303,6 +350,14 @@ extension AgentLoop {
             + "swipe its card up with flick. Each screen comes with its elements: number, text (icon or img if none) and "
             + "center. Tap or long-press an element by its number (box); x and y, pixels in the screenshot "
             + "(\(w)x\(h), origin top-left), are for swipes and places no element covers."
+        let named = "Run these actions on the iPhone in order; you see the screen again once it has stopped changing. "
+            + "A mouse and a keyboard are plugged into the phone: tap clicks, longpress holds the click, swipe drags slowly "
+            + "and rests before letting go (scrolls, drags; flick lets go while moving), key presses a shortcut, home goes "
+            + "to the Home Screen and leaves the app as it was, open opens an app by name. To close an app: switcher, then "
+            + "swipe its card up with flick. Tap or long-press by naming the target as you would point it out to someone "
+            + "looking at this screen: its text, or what it looks like and where (\"search field at the top\", \"green + of "
+            + "the ¥21 strawberry\"); it is found on the screen you see now. x and y, pixels in the screenshot "
+            + "(\(w)x\(h), origin top-left), are for swipes."
         let full = "Run these actions on the iPhone in order; you see the screen again once it has stopped changing. "
                 + "You act through a mouse pointer and a hardware keyboard plugged into the phone, not a finger: tap is a click, "
                 + "longpress holds the click, swipe drags the pointer slowly and rests before letting go (it scrolls and drags; "
@@ -314,7 +369,7 @@ extension AgentLoop {
                 + "where a tap landed. Coordinates: x and y are pixels in the screenshot (\(w)x\(h), origin top-left)."
         let phone: FastJSON = [
             "name": "phone",
-            "description": numbered ? brief : full,
+            "description": located ? named : numbered ? brief : full,
             "parameters": ["type": "object", "required": ["actions"], "properties": ["actions": actions] as FastJSON] as FastJSON]
         let result: FastJSON = ["result": ["type": "string"]]
         let done: FastJSON = [

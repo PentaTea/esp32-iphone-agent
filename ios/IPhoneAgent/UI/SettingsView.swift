@@ -131,6 +131,13 @@ struct SettingsView: View {
                     Toggle(isOn: $settings.fastLoop) {
                         SettingsLabel(title: "Fast loop", symbol: "bolt.fill", color: .yellow)
                     }
+                    if settings.fastLoop {  // taps found by Manina's Locate (Locate); empty: the element list
+                        SecureField(text: $settings.locateKey, prompt: Text(verbatim: "hsk_live_…")) {
+                            Text(verbatim: "Manina key")
+                        }
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    }
                     if #available(iOS 27.0, *), app.onDeviceCapture {
                         Button { geometryCheck = true } label: {
                             SettingsLabel(title: "Screen geometry check", symbol: "viewfinder", color: .teal)

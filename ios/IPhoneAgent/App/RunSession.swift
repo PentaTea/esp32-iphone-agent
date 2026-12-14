@@ -334,7 +334,8 @@ extension AppModel {
                 ? .unattended(repairMirroring: MirrorSpots.load()?.validNow == true) : .attended
             agent.speculate = settings.speculativeLook
             agent.fast = settings.fastLoop && !settings.apiKey.isEmpty
-                ? FastModel(baseURL: settings.baseURL, apiKey: settings.apiKey, model: settings.currentModel ?? "") : nil
+                ? FastModel(baseURL: settings.baseURL, apiKey: settings.apiKey, model: settings.currentModel ?? "",
+                            locateKey: settings.locateKey.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
             // A run resumed after a relaunch has no list yet: without it the app's guide was gone from step one of the
             // resumed part (2026-11-18, a food-order run tapped shop names again after each Continue).
             if !resume || agent.guides.isEmpty { agent.guides = await AppGuides.shared.list() }  // prefetched; none when unreachable

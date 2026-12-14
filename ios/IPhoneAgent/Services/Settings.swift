@@ -36,7 +36,7 @@ import UIKit
     @Published var extraBody: String { didSet { defaults.set(extraBody, forKey: "extraBody"); configurationRevision += 1 } }          // JSON object
     /// ChatGPT sign-in: the reasoning effort chosen for the model, "" = none chosen (low, or the model's first).
     @Published var reasoningEffort: String { didSet { defaults.set(reasoningEffort, forKey: "reasoningEffort"); configurationRevision += 1 } }
-    @Published var apiKey: String { didSet { keychain.set(apiKey, for: "llm-api-key"); DebugLog.redact([apiKey])
+    @Published var apiKey: String { didSet { keychain.set(apiKey, for: "llm-api-key"); DebugLog.redact([apiKey, locateKey])
         if apiKey != oldValue { modelsChanged() } } }
     /// What the agent is called (Agent tab title, greeting, Live Activity); empty = the default.
     /// The endpoint's model list (GET /models), for the pickers; empty until loaded or when it can't be fetched.
@@ -79,6 +79,9 @@ import UIKit
     @Published var speculativeLook: Bool { didSet { defaults.set(speculativeLook, forKey: "speculativeLook") } }
     /// The fast loop (AgentLoop+Fast) for runs on one's own endpoint; on by default.
     @Published var fastLoop: Bool { didSet { defaults.set(fastLoop, forKey: "fastLoop") } }
+    /// A Manina API key (manina.ai/llm), kept in the Keychain: with it the fast loop's taps name their target and
+    /// Manina's Locate finds it (Locate), instead of the model picking a number from the element list. Empty: the list.
+    @Published var locateKey: String { didSet { keychain.set(locateKey, for: "manina-locate-key"); DebugLog.redact([apiKey, locateKey]) } }
     @Published var acceptedDisclaimer: Bool { didSet { defaults.set(acceptedDisclaimer, forKey: "acceptedDisclaimer") } }
 
     /// info: where build-time presets are read from (the app's Info.plist; tests pass none).
@@ -108,6 +111,7 @@ import UIKit
         runEndSound = defaults.bool(forKey: Self.runEndSoundKey)
         speculativeLook = defaults.object(forKey: "speculativeLook") as? Bool ?? true
         fastLoop = defaults.object(forKey: "fastLoop") as? Bool ?? true
+        locateKey = Self.stored(keychain.get("manina-locate-key")) ?? ""
         acceptedDisclaimer = defaults.bool(forKey: "acceptedDisclaimer")
         provider = defaults.string(forKey: "modelProvider").flatMap(ModelProvider.init(rawValue:))
             ?? ModelProvider.infer(baseURL: baseURL, model: model)
@@ -117,7 +121,7 @@ import UIKit
         }
         customEndpoints = Self.loadCustom(defaults)
         activeCustomID = defaults.string(forKey: "customEndpointID")
-        DebugLog.redact([apiKey])  // never in debug.log
+        DebugLog.redact([apiKey, locateKey])  // never in debug.log
         if defaults === UserDefaults.standard {
             SettingsBackup.save(defaults)
             backupObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: defaults,

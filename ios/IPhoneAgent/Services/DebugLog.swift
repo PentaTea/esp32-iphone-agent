@@ -13,6 +13,7 @@ enum DebugLog {
     private static let recentLimit = 256_000, recentKeep = 64_000
     private static let queue = DispatchQueue(label: "debug-log")
     nonisolated(unsafe) private static var secrets: [String] = []
+    nonisolated(unsafe) private static var secretsBy: [String: [String]] = [:]  // each caller's own (redact)
     private static let lock = NSLock()
     /// Each (redacted) line also goes here, on the caller's thread (the app relays it to the Mac harness).
     nonisolated(unsafe) static var relay: ((String) -> Void)?
@@ -24,10 +25,15 @@ enum DebugLog {
         return f
     }()
 
-    /// Strings never to write (e.g. the API key); replaced by "‹redacted›".
-    static func redact(_ values: [String]) {
+    /// Strings never to write (e.g. the API key); replaced by "‹redacted›". Each caller (`owner`, its file) sets its
+    /// own: a new set replaces that caller's earlier one, and the others' stay hidden (one list for all let a ChatGPT
+    /// sign-in unhide the model key).
+    static func redact(_ values: [String], owner: String = #fileID) {
         let keep = values.filter { $0.count >= 6 }
-        lock.lock(); secrets = keep; lock.unlock()
+        lock.lock()
+        secretsBy[owner] = keep
+        secrets = Array(Set(secretsBy.values.joined()))
+        lock.unlock()
     }
 
     /// The last n lines of debug.log (after pending writes).
