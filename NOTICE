@@ -20,3 +20,9 @@ work credits it visibly, for example:
 The Note 4 battery estimate uses the voltage curve from zectrix-note4-epd-demo by Zectrix Lab.
 Copyright (c) 2026 Zectrix Lab. Licensed under the MIT License; see hardware/hid_bridge/LICENSE-ZECTRIX.
 Source: https://github.com/itopinion/zectrix-note4-epd-demo
+
+The fast loop's screen-element detector is Microsoft OmniParser v2's icon_detect_v3, in the Core ML conversion
+1of2/omniparser-v2-coreml-w8. Neither is in this repository: ios/scripts/fetch-detector.sh downloads them at build time.
+Copyright (c) Microsoft Corporation. Licensed under the MIT License; the license ships in the app as
+Models/LICENSE-OmniParser. Sources: https://huggingface.co/microsoft/OmniParser-v2.0 and
+https://huggingface.co/1of2/omniparser-v2-coreml-w8

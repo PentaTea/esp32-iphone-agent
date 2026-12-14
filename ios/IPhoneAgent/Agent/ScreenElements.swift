@@ -1,0 +1,260 @@
+import CoreGraphics
+import CoreML
+import Foundation
+import ImageIO
+
+/// One thing on a screenshot the fast loop can name by number: what Microsoft OmniParser's detector boxes (buttons,
+/// icons, fields, chips, pictures; never blank space), with the text Apple Vision reads inside, or a line of text no
+/// box holds.
+struct ScreenElement {
+    let id: Int
+    let text: String  // what is written in it, at most 14 characters; empty for an icon or a picture
+    let box: CGRect   // screenshot pixels, origin top-left
+    var center: CGPoint { CGPoint(x: box.midX, y: box.midY) }
+}
+
+/// A screen as a numbered list of its elements, for the fast loop: the model names an element's number and the tap
+/// goes to that element's center. Why: on Meituan (2026-12-14) inkling-2-small read the screen right but put 7 taps
+/// one row above the 草莓 chip it named and one on a product's title instead of its "+". Offline, on three of that
+/// run's screens, it picked the right element 23 times of 24 given this list and a screenshot cut to 240-360 px
+/// wide (the list carries the text, the picture only what icons look like), so a step sends 15-30 KB, not ~100 KB.
+enum ScreenElements {
+    /// The long side of the screenshot sent with the list (270x384 portrait).
+    static let longSide = 384
+
+    /// Whether screens can be read this way: the detector is bundled (scripts/fetch-detector.sh), the iPhone runs
+    /// iOS 18 or later (two input sizes in one model), and it loaded. The first call after an install compiles it.
+    static func ready() async -> Bool {
+        guard #available(iOS 18.0, *) else { return false }
+        return await ElementDetector.shared() != nil
+    }
+
+    /// The elements of a screenshot, top to bottom and left to right. `pointer`: where the last action left the mouse
+    /// pointer, as a fraction of the screen, if known: the detector boxes its dot like a button, so that box is left out.
+    static func read(_ image: CGImage, pointer: CGPoint?) async -> (elements: [ScreenElement], note: String)? {
+        guard #available(iOS 18.0, *), let detector = await ElementDetector.shared() else { return nil }
+        let t0 = now()
+        async let found = detector.boxes(image)
+        async let ocr = UITreeOCR.lines(image, languages: UITreeOCR.chinese, whole: true)
+        let (boxes, lines) = await (found, ocr)
+        let elements = merge(boxes.rects, lines: lines, width: Double(image.width), height: Double(image.height), pointer: pointer)
+        let note = String(format: "%d elements from %d boxes and %d text lines in %.0f ms (detector %.0f ms)",
+                          elements.count, boxes.rects.count, lines.count, (now() - t0) * 1000, boxes.seconds * 1000)
+        return (elements, note)
+    }
+
+    /// The detector's boxes and Vision's lines as one list. A box bigger than 15% of the screen is a whole card or
+    /// panel whose parts are boxed too; each line goes to the smallest box holding its center, or stands alone; two
+    /// boxes on one spot (the detector boxes some things twice) become one.
+    static func merge(_ boxes: [CGRect], lines: [(text: String, box: [Int])], width w: Double, height h: Double,
+                      pointer: CGPoint?) -> [ScreenElement] {
+        var places: [(box: CGRect, lines: [(y: Int, x: Int, text: String)])] = []
+        for r in boxes where r.width * r.height <= 0.15 * w * h {
+            if let p = pointer, abs(r.midX - p.x * w) < 0.02 * w, abs(r.midY - p.y * h) < 0.02 * w, r.width < 0.045 * w { continue }
+            places.append((r, []))
+        }
+        let boxed = places.count
+        for line in lines where line.box.count == 4 {
+            let b = line.box, c = CGPoint(x: Double(b[0] + b[2]) / 2, y: Double(b[1] + b[3]) / 2)
+            let item = (y: b[1], x: b[0], text: line.text)
+            if let i = places.indices.prefix(boxed).filter({ places[$0].box.contains(c) })
+                .min(by: { places[$0].box.width * places[$0].box.height < places[$1].box.width * places[$1].box.height }) {
+                places[i].lines.append(item)
+            } else {
+                places.append((CGRect(x: b[0], y: b[1], width: b[2] - b[0], height: b[3] - b[1]), [item]))
+            }
+        }
+        let row = 0.0137 * h  // 14 px on a 1024 px tall screen
+        places.sort { (Int($0.box.midY / row), $0.box.midX) < (Int($1.box.midY / row), $1.box.midX) }
+        var kept: [(box: CGRect, lines: [(y: Int, x: Int, text: String)])] = []
+        for p in places {
+            if let i = kept.firstIndex(where: { abs($0.box.midX - p.box.midX) < 0.011 * w && abs($0.box.midY - p.box.midY) < 0.011 * w }) {
+                kept[i].lines += p.lines
+            } else {
+                kept.append(p)
+            }
+        }
+        return kept.enumerated().map { i, p in
+            let text = p.lines.sorted { ($0.y, $0.x) < ($1.y, $1.x) }.map(\.text).joined(separator: " ")
+                .trimmingCharacters(in: .whitespaces)
+            return ScreenElement(id: i + 1, text: String(text.prefix(14)), box: p.box)
+        }
+    }
+
+    /// The list as the model gets it, one element a line: "29 时令章姬奶油草莓300g 177,254", or "35 icon 167,232"
+    /// ("img" for a box over ~60x60 px on a 720 px wide screen), centers in the pixels of the screenshot sent with it.
+    static func listing(_ elements: [ScreenElement], frame: CGSize, sent: CGSize) -> String {
+        let sx = sent.width / frame.width, sy = sent.height / frame.height, big = 0.0049 * frame.width * frame.height
+        return elements.map { e in
+            let kind = e.text.isEmpty ? (e.box.width * e.box.height > big ? "img" : "icon") : e.text
+            return "\(e.id) \(kind) \(Int((e.center.x * sx).rounded())),\(Int((e.center.y * sy).rounded()))"
+        }.joined(separator: "\n")
+    }
+
+    /// The screenshot cut to `longSide` px on its long side, as a JPEG at quality 0.35, with its size.
+    static func small(_ jpeg: Data, longSide: Int = ScreenElements.longSide) -> (jpeg: Data, width: Int, height: Int)? {
+        guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                                       kCGImageSourceThumbnailMaxPixelSize: longSide] as CFDictionary)
+        else { return nil }
+        let out = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dst, thumb, [kCGImageDestinationLossyCompressionQuality: 0.35] as CFDictionary)
+        guard CGImageDestinationFinalize(dst) else { return nil }
+        return (out as Data, thumb.width, thumb.height)
+    }
+
+    static func image(_ jpeg: Data) -> CGImage? {
+        CGImageSourceCreateWithData(jpeg as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+    }
+}
+
+/// Microsoft OmniParser v2's interactable-element detector (icon_detect_v3, YOLOv9-E, MIT), as the Core ML package
+/// with 8-bit weights from 1of2/omniparser-v2-coreml-w8 (scripts/fetch-detector.sh). One class ("something you can
+/// act on"); input a 1280x1280 letterbox, the screenshot in its top-left corner on gray 114; output, per grid cell of
+/// strides 8, 16 and 32, a confidence logit and the box's left, top, right and bottom distances in strides. Its
+/// boxes on three Meituan screens (2026-12-14, the original weights at 1280) held every history chip, "+", close
+/// button and keyboard key; it also boxes the pointer's dot and whole cards (ScreenElements.merge drops those).
+@available(iOS 18.0, *)
+actor ElementDetector {
+    static let side = 1280
+    private let model: MLModel
+    private let input: String, output: String
+
+    private init(model: MLModel) {
+        self.model = model
+        input = model.modelDescription.inputDescriptionsByName.keys.contains("image") ? "image"
+            : model.modelDescription.inputDescriptionsByName.keys.first ?? "image"
+        output = model.modelDescription.outputDescriptionsByName.keys.contains("predictions") ? "predictions"
+            : model.modelDescription.outputDescriptionsByName.keys.first ?? "predictions"
+    }
+
+    private static let loading = Task<ElementDetector?, Never> { await load() }
+    static func shared() async -> ElementDetector? { await loading.value }
+
+    /// The bundled package compiled once into Application Support (named by its weights' size, so a new model is
+    /// compiled again), loaded for the Neural Engine, and run once on a blank picture: the first prediction after a
+    /// load builds the Neural Engine's program and takes far longer than the rest.
+    private static func load() async -> ElementDetector? {
+        let fm = FileManager.default
+        guard let pkg = Bundle.main.url(forResource: "OmniParserDetector", withExtension: "mlpackage", subdirectory: "Models") else {
+            DebugLog.write("elements: no detector in the app (run ios/scripts/fetch-detector.sh before building)")
+            return nil
+        }
+        do {
+            let t0 = now()
+            let weights = pkg.appendingPathComponent("Data/com.apple.CoreML/weights/weight.bin")
+            let size = (try? fm.attributesOfItem(atPath: weights.path)[.size] as? Int) ?? 0
+            let dir = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let compiled = dir.appendingPathComponent("OmniParserDetector-\(size).mlmodelc")
+            var compiledNow = false
+            if !fm.fileExists(atPath: compiled.path) {
+                let made = try await MLModel.compileModel(at: pkg)
+                try? fm.removeItem(at: compiled)
+                try fm.moveItem(at: made, to: compiled)
+                compiledNow = true
+            }
+            let config = MLModelConfiguration()
+            config.computeUnits = .cpuAndNeuralEngine
+            config.functionName = "detect_\(side)"
+            let model = try await MLModel.load(contentsOf: compiled, configuration: config)
+            let detector = ElementDetector(model: model)
+            let t1 = now()
+            let blank = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
+            if let blank { _ = await detector.boxes(blank) }
+            DebugLog.write(String(format: "elements: detector %@ in %.1f s, first run %.1f s (%@ in, %@ out)",
+                                  compiledNow ? "compiled and loaded" : "loaded", t1 - t0, now() - t1,
+                                  detector.input, detector.output))
+            return detector
+        } catch {
+            DebugLog.write("elements: the detector did not load: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// The boxes in `image`'s pixels (confidence over 0.05, overlaps over 0.45 IoU merged, at most 300), and the
+    /// seconds the detector took.
+    func boxes(_ image: CGImage) -> (rects: [CGRect], seconds: Double) {
+        let t0 = now()
+        let S = Self.side, plane = S * S
+        let scale = Double(S) / Double(max(image.width, image.height))
+        // The letterbox as RGBX bytes: gray 114 everywhere, then the screenshot drawn into the top-left corner
+        // (Core Graphics puts y = 0 at the bottom, and its buffer's first row at the top).
+        var pixels = [UInt8](repeating: 114, count: plane * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            guard let ctx = CGContext(data: raw.baseAddress, width: S, height: S, bitsPerComponent: 8, bytesPerRow: S * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            else { return }
+            ctx.interpolationQuality = .medium
+            let w = Double(image.width) * scale, h = Double(image.height) * scale
+            ctx.draw(image, in: CGRect(x: 0, y: Double(S) - h, width: w, height: h))
+        }
+        guard let tensor = try? MLMultiArray(shape: [1, 3, NSNumber(value: S), NSNumber(value: S)], dataType: .float16)
+        else { return ([], now() - t0) }
+        let unit = (0..<256).map { Float16(Float($0) / 255) }
+        tensor.withUnsafeMutableBytes { raw, strides in
+            let dst = raw.bindMemory(to: Float16.self)
+            let cs = strides[1], ys = strides[2], xs = strides[3]
+            pixels.withUnsafeBufferPointer { src in
+                for y in 0..<S {
+                    for x in 0..<S {
+                        let p = (y * S + x) * 4, o = y * ys + x * xs
+                        dst[o] = unit[Int(src[p])]
+                        dst[cs + o] = unit[Int(src[p + 1])]
+                        dst[2 * cs + o] = unit[Int(src[p + 2])]
+                    }
+                }
+            }
+        }
+        guard let out = try? model.prediction(from: MLDictionaryFeatureProvider(dictionary: [input: MLFeatureValue(multiArray: tensor)])),
+              let pred = out.featureValue(for: output)?.multiArrayValue else { return ([], now() - t0) }
+        var found: [(rect: CGRect, score: Float)] = []
+        let shape = pred.shape.map(\.intValue)
+        pred.withUnsafeBytes { raw in
+            let st = pred.strides.map(\.intValue)
+            let last = shape.last ?? 1
+            // anchor i of channel c: [1, 5, N] or [1, 5, rows, columns] (the Neural Engine may pad rows)
+            let at: (Int, Int) -> Int = shape.count == 4 ? { c, i in c * st[1] + (i / last) * st[2] + (i % last) * st[3] }
+                                                          : { c, i in c * st[1] + i * st[2] }
+            let value: (Int) -> Float = pred.dataType == .float16
+                ? { Float(raw.load(fromByteOffset: $0 * 2, as: Float16.self)) }
+                : { raw.load(fromByteOffset: $0 * 4, as: Float.self) }
+            let floor = Float(log(0.05 / 0.95))  // logit of 0.05
+            var i = 0
+            for stride in [8, 16, 32] {
+                let g = S / stride, s = Float(stride)
+                for gy in 0..<g {
+                    for gx in 0..<g {
+                        defer { i += 1 }
+                        let logit = value(at(0, i))
+                        guard logit > floor else { continue }
+                        let l = value(at(1, i)) * s, t = value(at(2, i)) * s, r = value(at(3, i)) * s, b = value(at(4, i)) * s
+                        let cx = (Float(gx) + 0.5) * s, cy = (Float(gy) + 0.5) * s
+                        let k = 1 / Float(scale)
+                        found.append((CGRect(x: Double((cx - l) * k), y: Double((cy - t) * k),
+                                             width: Double((l + r) * k), height: Double((t + b) * k)), 1 / (1 + exp(-logit))))
+                    }
+                }
+            }
+        }
+        let frame = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        return (Self.suppress(found, limit: 300).map { $0.intersection(frame) }.filter { !$0.isNull && $0.width > 2 && $0.height > 2 },
+                now() - t0)
+    }
+
+    /// Non-maximum suppression: best first, dropping a box that overlaps a kept one by more than 0.45 IoU.
+    static func suppress(_ boxes: [(rect: CGRect, score: Float)], limit: Int) -> [CGRect] {
+        var kept: [CGRect] = []
+        for (r, _) in boxes.sorted(by: { $0.score > $1.score }).prefix(3000) {
+            let overlaps = kept.contains { k in
+                let i = k.intersection(r)
+                guard !i.isNull else { return false }
+                let inter = i.width * i.height
+                return inter / (k.width * k.height + r.width * r.height - inter) > 0.45
+            }
+            if !overlaps { kept.append(r); if kept.count == limit { break } }
+        }
+        return kept
+    }
+}

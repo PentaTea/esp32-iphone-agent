@@ -30,6 +30,12 @@ targets:
       - path: ../prompts  # the model prompts, bundled as a folder
         type: folder
         buildPhase: resources
+      # The fast loop's screen-element detector (scripts/fetch-detector.sh puts it here; not in git). Copied as a
+      # folder so Xcode leaves the .mlpackage alone; ScreenElements compiles it on the phone once.
+      - path: Models
+        type: folder
+        buildPhase: resources
+        optional: true
     dependencies:
       - target: AgentActivity
         embed: true
