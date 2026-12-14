@@ -99,27 +99,17 @@ import XCTest
         XCTAssertEqual(CaptureBackend.current, .airPlay)
     }
 
-    func testCaptureSizePreservesPortraitAndLandscapeAspect() throws {
+    func testScreenRectCutsTheScreenOutOfThePicture() throws {
         guard #available(iOS 27.0, *) else { throw XCTSkip("Requires iOS 27") }
-        XCTAssertEqual(ScreenCaptureFeed.captureSize(for: CGSize(width: 390, height: 844)),
-                       CGSize(width: 960, height: 2078))
-        XCTAssertEqual(ScreenCaptureFeed.captureSize(for: CGSize(width: 844, height: 390)),
-                       CGSize(width: 960, height: 444))
-    }
-
-    func testScreenPartFindsThePortraitScreenInAWideDisplay() throws {
-        guard #available(iOS 27.0, *) else { throw XCTSkip("Requires iOS 27") }
-        // iPhone19,4 (2026-12-14): a 1280x720 display for a 0.70 portrait screen, shown upright between black bars
-        let part = ScreenCaptureFeed.screenPart(content: CGSize(width: 1280, height: 720), screen: CGSize(width: 504, height: 720))
-        XCTAssertEqual(part.width, 0.394, accuracy: 0.001)
-        XCTAssertEqual(part.midX, 0.5, accuracy: 0.001)
-        XCTAssertEqual(part.height, 1)
-        XCTAssertEqual(ScreenCaptureFeed.captureSize(for: CGSize(width: 1280, height: 720), part: part), CGSize(width: 2438, height: 1371))
-        XCTAssertEqual(ScreenCaptureFeed.screenPart(content: CGSize(width: 390, height: 844), screen: CGSize(width: 390, height: 844)),
-                       CGRect(x: 0, y: 0, width: 1, height: 1))
-        let tall = ScreenCaptureFeed.screenPart(content: CGSize(width: 390, height: 844), screen: CGSize(width: 844, height: 390))
-        XCTAssertEqual(tall.width, 1)
-        XCTAssertEqual(tall.midY, 0.5, accuracy: 0.001)
+        // iPhone19,4 (2026-12-14): the inner screen in the middle of a 2434x1369 picture, ContentRect at scale 3
+        XCTAssertEqual(ScreenCaptureFeed.screenRect(content: CGRect(x: 245.158, y: 0, width: 321.017, height: 456.333),
+                                                    scale: 3, width: 2434, height: 1369),
+                       CGRect(x: 736, y: 0, width: 962, height: 1369))
+        XCTAssertNil(ScreenCaptureFeed.screenRect(content: CGRect(x: 0, y: 0, width: 455.333, height: 455.333),
+                                                  scale: 3, width: 1366, height: 1366))  // the screen fills it
+        XCTAssertNil(ScreenCaptureFeed.screenRect(content: .zero, scale: 3, width: 1366, height: 1366))
+        XCTAssertNil(ScreenCaptureFeed.screenRect(content: CGRect(x: 10, y: 10, width: 100, height: 100),
+                                                  scale: 0, width: 1366, height: 1366))
     }
 
     func testWaitingForFrameReportsStoppedCapture() async throws {

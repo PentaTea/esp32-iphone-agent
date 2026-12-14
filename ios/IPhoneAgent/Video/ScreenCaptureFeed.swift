@@ -55,25 +55,24 @@ struct ScreenCaptureError: LocalizedError {
         #endif
     }
 
-    /// Preserve the selected content aspect ratio while limiting capture bandwidth: the screen's own part of the
-    /// picture (`screenPart`) is 960 pixels wide.
-    static func captureSize(for content: CGSize, part: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) -> CGSize {
-        let width = min((960 / max(part.width, 0.1)).rounded(), 4096)
-        return CGSize(width: width, height: (width * content.height / content.width).rounded())
-    }
+    /// The picture ScreenCaptureKit is asked for: a square this many pixels on a side, so the screen fits it whole
+    /// whatever its shape. The picker's display size is no guide to the screen's: a 2026 foldable (iPhone19,4, iOS
+    /// 27.2.1, 2026-12-14) gave 1280x720 for its 0.70 portrait inner screen, which then filled the middle 40% of
+    /// every frame. Each frame says where the screen is in it (`screenRect`), and only that part is kept.
+    static let captureSide = 1366
 
-    /// Where the screen sits in the captured picture, as fractions of it (top-left origin): all of it when the
-    /// picker's content has the screen's shape, else the middle part the screen fills when fitted into it. A 2026
-    /// foldable (iPhone19,4, iOS 27.2.1, 2026-12-14) gave a 1280x720 display for its 0.70 portrait screen, and every
-    /// frame held the screen upright in the middle 40% between black bars: taps then landed off by up to a third of
-    /// the screen's width, and the model saw the screen at 40% of the frame's width.
-    static func screenPart(content: CGSize, screen: CGSize) -> CGRect {
-        let all = CGRect(x: 0, y: 0, width: 1, height: 1)
-        guard content.width > 0, content.height > 0, screen.width > 0, screen.height > 0 else { return all }
-        let c = content.width / content.height, s = screen.width / screen.height
-        if abs(c / s - 1) < 0.02 { return all }
-        if s < c { let w = s / c; return CGRect(x: (1 - w) / 2, y: 0, width: w, height: 1) }  // bars left and right
-        let h = c / s; return CGRect(x: 0, y: (1 - h) / 2, width: 1, height: h)  // bars above and below
+    /// Where the screen is in a `width` x `height` picture, in its pixels (top-left origin), from the frame's
+    /// ContentRect, which ScreenCaptureKit gives in points of the picture: pixels / DisplayResolution (iPhone19,4:
+    /// a 2434x1369 picture, ContentRect 245.16, 0, 321.02 x 456.33 at 3; the lit part of the frame, exactly). Rounded
+    /// inwards, so no black edge is kept. Nil: the screen fills the picture, or the rect is unusable.
+    nonisolated static func screenRect(content: CGRect, scale: Double, width: Int, height: Int) -> CGRect? {
+        guard scale > 0, content.width > 0, content.height > 0, width > 0, height > 0 else { return nil }
+        let x0 = max(0, (content.minX * scale - 0.01).rounded(.up)), y0 = max(0, (content.minY * scale - 0.01).rounded(.up))
+        let x1 = min(Double(width), (content.maxX * scale + 0.01).rounded(.down))
+        let y1 = min(Double(height), (content.maxY * scale + 0.01).rounded(.down))
+        guard x1 - x0 >= 16, y1 - y0 >= 16 else { return nil }
+        if x0 == 0, y0 == 0, x1 == Double(width), y1 == Double(height) { return nil }
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
     init(controlLink: @escaping () -> Bool = { true }) {
@@ -193,16 +192,12 @@ struct ScreenCaptureError: LocalizedError {
             await failed(ScreenCaptureError(message: String(localized: "No screen image arrived. Stop sharing and try again.")))
             return
         }
-        let screen = DeviceScreen.size
-        let part = Self.screenPart(content: content, screen: screen)
-        let dimensions = Self.captureSize(for: content, part: part)
-        receiver.screenPart = part  // before the stream starts: no frame is converted yet
-        DebugLog.write(String(format: "capture: display %.0fx%.0f, screen %.0fx%.0f pt: picture %.0fx%.0f, screen part x %.3f-%.3f y %.3f-%.3f",
-                              content.width, content.height, screen.width, screen.height, dimensions.width, dimensions.height,
-                              part.minX, part.maxX, part.minY, part.maxY))
+        let side = Self.captureSide
+        DebugLog.write(String(format: "capture: picker display %.0fx%.0f; asking for a %dx%d picture, cut to the screen in each frame",
+                              content.width, content.height, side, side))
         let config = SCStreamConfiguration()
-        config.width = Int(dimensions.width)
-        config.height = Int(dimensions.height)
+        config.width = side
+        config.height = side
         config.capturesAudio = false
         let next = SCStream(filter: filter, configuration: config, delegate: callbacks)
         output = receiver; stream = next
@@ -328,32 +323,42 @@ private final class CaptureCallbacks: NSObject, SCContentSharingPickerObserver, 
 @available(iOS 27.0, *)
 private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     struct Image: Sendable { let jpeg: Data; let size: CGSize; let capturedAt: Double }
+    /// A frame on its way to JPEG: its pixels, where the screen is in them (nil: all of them), and when it was shown.
+    struct Frame { let pixels: CVImageBuffer; let screen: CGRect?; let capturedAt: Double }
+    typealias Turn = (key: String, orientation: CGImagePropertyOrientation)
+    static let contentRectKey = SCStreamFrameInfo(rawValue: "SCStreamUpdateFrameContentRect")
+    static let resolutionKey = SCStreamFrameInfo(rawValue: "SCStreamUpdateFrameDisplayResolution")
     let queue = DispatchQueue(label: "screen.capture", qos: .userInitiated)
     private let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     private let publish: @Sendable (Image) -> Void
     private let unavailable: @Sendable () -> Void
-    /// The screen's part of each picture (ScreenCaptureFeed.screenPart); cut out when the rest is black bars.
-    var screenPart = CGRect(x: 0, y: 0, width: 1, height: 1)
-    private var cutting: Bool?
-    // Screen geometry check: whole pictures and what ScreenCaptureKit attached to them (queue only).
+    private var lastScreen: CGRect?? = .none
+    // Screen geometry check: whole pictures and everything attached to them (queue only).
     private var geometryFolder: URL?
     private var geometrySignature = ""
     private var geometrySaved = 0
-    private var latest: (pixels: CVImageBuffer, note: String)?
+    private var changedSaved = 0
+    private var changedAt = -Double.infinity
+    private var loggedNote = ""
+    private var latest: (frame: Frame, note: String, turn: Turn?)?
     private var wasUnavailable = false
     private var enabled = true
-    private lazy var throttle = FrameThrottle<(CVImageBuffer, Double)>(queue: queue, interval: 0.25) { [weak self] value in
-        self?.convert(value.0, capturedAt: value.1)
+    private lazy var throttle = FrameThrottle<Frame>(queue: queue, interval: 0.25) { [weak self] frame in
+        self?.convert(frame)
     }
     init(publish: @escaping @Sendable (Image) -> Void, unavailable: @escaping @Sendable () -> Void) {
         self.publish = publish; self.unavailable = unavailable
     }
     func disable() { queue.sync { enabled = false; throttle.reset(); latest = nil } }
     func recordGeometry(_ folder: URL?) {
-        queue.async { [self] in geometryFolder = folder; geometrySignature = ""; geometrySaved = 0; if folder == nil { latest = nil } }
+        queue.async { [self] in
+            geometryFolder = folder; geometrySignature = ""; geometrySaved = 0; changedSaved = 0
+            changedAt = -Double.infinity; loggedNote = ""
+            if folder == nil { latest = nil }
+        }
     }
     func saveLatest(_ label: String) {
-        queue.async { [self] in if let latest { saveGeometry(latest.pixels, note: latest.note, label: label) } }
+        queue.async { [self] in if let latest { save(latest.frame, note: latest.note, turn: latest.turn, label: label) } }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -370,59 +375,119 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         guard status == SCFrameStatus.complete.rawValue || status == SCFrameStatus.started.rawValue else { return }
         wasUnavailable = false
         guard let raw = info[.displayTime] as? NSNumber, let pixels = CMSampleBufferGetImageBuffer(sample) else { return }
+        let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
+        let content = (info[Self.contentRectKey] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
+        let scale = (info[Self.resolutionKey] as? NSNumber)?.doubleValue ?? 0
+        let screen = content.flatMap { ScreenCaptureFeed.screenRect(content: $0, scale: scale, width: width, height: height) }
+        if lastScreen != .some(screen) {
+            lastScreen = .some(screen)
+            DebugLog.write(screen.map { String(format: "capture: the screen is x %.0f-%.0f y %.0f-%.0f of the %dx%d picture",
+                                                $0.minX, $0.maxX, $0.minY, $0.maxY, width, height) }
+                           ?? "capture: the screen fills the \(width)x\(height) picture")
+        }
         // SDK declares displayTime as mach absolute time. Convert using CoreMedia's host clock,
         // then map into the wall clock used by HID actions. A missing/invalid clock never looks fresh.
-        if geometryFolder != nil {
-            let shown = info.filter { !$0.key.rawValue.contains("DisplayTime") && !$0.key.rawValue.contains("DirtyRects") && !$0.key.rawValue.contains("Status") }
-                .map { "\($0.key.rawValue.replacingOccurrences(of: "SCStreamUpdateFrame", with: ""))=\(String(describing: $0.value).split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " "))" }
-                .sorted().joined(separator: " ")
-            let note = "\(CVPixelBufferGetWidth(pixels))x\(CVPixelBufferGetHeight(pixels)) \(shown)"
-            latest = (pixels, note)
-            let signature = note + " " + Self.litBox(pixels)
-            if signature != geometrySignature { geometrySignature = signature; saveGeometry(pixels, note: note, label: "changed") }
-        }
         let displayed = CMClockMakeHostTimeFromSystemUnits(raw.uint64Value).seconds
-        guard displayed.isFinite, displayed > 0, displayed <= host + 0.05 else { return }
-        throttle.submit((pixels, wall + min(0, displayed - host)))
+        let valid = displayed.isFinite && displayed > 0 && displayed <= host + 0.05
+        let frame = Frame(pixels: pixels, screen: screen, capturedAt: valid ? wall + min(0, displayed - host) : 0)
+        if geometryFolder != nil { observe(sample, info: info, frame: frame) }
+        if valid { throttle.submit(frame) }
     }
 
-    private func convert(_ pixels: CVImageBuffer, capturedAt: Double) {
+    private func convert(_ frame: Frame) {
         autoreleasepool {
-            var image = CIImage(cvPixelBuffer: pixels)
-            if screenPart.width < 1 || screenPart.height < 1 {
-                // Only bars are cut: a picture whose outside part shows anything keeps all of it (the screen turned).
-                let bars = Self.barsBlack(pixels, outside: screenPart)
-                if bars != cutting {
-                    cutting = bars
-                    DebugLog.write("capture: \(bars ? "cutting the screen out of black bars" : "the part outside the screen is not black: whole picture kept")")
-                }
-                if bars {
-                    let e = image.extent, p = screenPart
-                    image = image.cropped(to: CGRect(x: e.minX + p.minX * e.width, y: e.minY + (1 - p.maxY) * e.height,
-                                                     width: p.width * e.width, height: p.height * e.height).integral)
-                }
-            }
+            let image = Self.picture(frame)
             guard let cg = context.createCGImage(image, from: image.extent) else { return }
             let bytes = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else { return }
             CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { return }
             publish(Image(jpeg: bytes as Data, size: CGSize(width: cg.width, height: cg.height),
-                          capturedAt: capturedAt))
+                          capturedAt: frame.capturedAt))
         }
     }
 
-    /// Every sampled pixel outside `part` (fractions, top-left origin) is black: 30 spots in each bar.
-    static func barsBlack(_ pixels: CVPixelBuffer, outside part: CGRect) -> Bool {
-        let across = [0.1, 0.3, 0.5, 0.7, 0.9], into = [0.25, 0.5, 0.75]
-        var spots: [(Double, Double)] = []
-        if part.minX > 0.01 {
-            for a in across { for b in into { spots += [(part.minX * b, a), (part.maxX + (1 - part.maxX) * b, a)] } }
+    /// The screen's part of the frame (Core Image's origin is bottom-left), turned by `orientation` if given.
+    static func picture(_ frame: Frame, orientation: CGImagePropertyOrientation? = nil) -> CIImage {
+        var image = CIImage(cvPixelBuffer: frame.pixels)
+        if let r = frame.screen {
+            image = image.cropped(to: CGRect(x: r.minX, y: image.extent.height - r.maxY, width: r.width, height: r.height))
         }
-        if part.minY > 0.01 {
-            for a in across { for b in into { spots += [(a, part.minY * b), (a, part.maxY + (1 - part.maxY) * b)] } }
+        if let orientation { image = image.oriented(orientation) }
+        return image
+    }
+
+    // MARK: Screen geometry check
+
+    /// Everything attached to a frame, without the values that change with every frame (times, dirty parts, ids):
+    /// it changes only when the capture's geometry or metadata does. Saves a whole picture then, at most once a
+    /// second and 60 times a check.
+    private func observe(_ sample: CMSampleBuffer, info: [SCStreamFrameInfo: Any], frame: Frame) {
+        let frameInfo = Dictionary(info.map { ($0.key.rawValue.replacingOccurrences(of: "SCStreamUpdateFrame", with: ""), $0.value) },
+                                   uniquingKeysWith: { a, _ in a }) as NSDictionary
+        var dicts: [(String, NSDictionary)] = [("frame", frameInfo)]
+        if let d = CMCopyDictionaryOfAttachments(allocator: nil, target: sample, attachmentMode: kCMAttachmentMode_ShouldPropagate) {
+            dicts.append(("sample", d as NSDictionary))
         }
-        return !spots.isEmpty && (reading(pixels) { lit in !spots.contains { lit($0.0, $0.1) } } ?? false)
+        if let d = CMCopyDictionaryOfAttachments(allocator: nil, target: sample, attachmentMode: kCMAttachmentMode_ShouldNotPropagate) {
+            dicts.append(("sample-local", d as NSDictionary))
+        }
+        if let d = CVBufferCopyAttachments(frame.pixels, .shouldPropagate) { dicts.append(("pixels", d as NSDictionary)) }
+        if let d = CVBufferCopyAttachments(frame.pixels, .shouldNotPropagate) { dicts.append(("pixels-local", d as NSDictionary)) }
+        if let f = CMSampleBufferGetFormatDescription(sample), let d = CMFormatDescriptionGetExtensions(f) {
+            dicts.append(("format", d as NSDictionary))
+        }
+        let screen = frame.screen.map { String(format: "x %.0f-%.0f y %.0f-%.0f", $0.minX, $0.maxX, $0.minY, $0.maxY) } ?? "all"
+        let note = "\(CVPixelBufferGetWidth(frame.pixels))x\(CVPixelBufferGetHeight(frame.pixels)) screen \(screen) "
+            + dicts.map { "\($0.0)\(Self.flat($0.1, skipping: Self.varies))" }.joined(separator: " ")
+        let turn = Self.orientation(in: dicts)
+        latest = (frame, note, turn)
+        let t = ProcessInfo.processInfo.systemUptime
+        if note != geometrySignature, t - changedAt >= 1, changedSaved < 60 {
+            geometrySignature = note; changedAt = t; changedSaved += 1
+            save(frame, note: note, turn: turn, label: "changed")
+        }
+    }
+
+    /// Keys whose values change with every frame.
+    static func varies(_ key: String) -> Bool {
+        ["Time", "Latency", "Dirty", "ID", "Seed"].contains { key.contains($0) }
+    }
+
+    /// An orientation among the attachments: a key naming one, with an EXIF orientation (1-8) for its value.
+    static func orientation(in dicts: [(String, NSDictionary)]) -> Turn? {
+        for (name, d) in dicts {
+            for pair in d {
+                let key = "\(pair.key)"
+                guard key.range(of: "orientation", options: .caseInsensitive) != nil, let n = pair.value as? NSNumber,
+                      (1...8).contains(n.intValue), let o = CGImagePropertyOrientation(rawValue: n.uint32Value) else { continue }
+                return ("\(name).\(key)", o)
+            }
+        }
+        return nil
+    }
+
+    /// A stable one-line form of attachment values: keys sorted, numbers to 2 places, objects by their type.
+    static func flat(_ value: Any, skipping skip: (String) -> Bool) -> String {
+        switch value {
+        case let d as NSDictionary:
+            let pairs = d.compactMap { pair -> String? in
+                let key = "\(pair.key)"
+                return skip(key) ? nil : "\(key)=\(flat(pair.value, skipping: skip))"
+            }
+            return "{" + pairs.sorted().joined(separator: " ") + "}"
+        case let a as NSArray:
+            return "[" + a.map { flat($0, skipping: skip) }.joined(separator: ",") + "]"
+        case let s as String:
+            return s.count > 60 ? String(s.prefix(60)) + "…" : s
+        case let n as NSNumber:
+            let x = n.doubleValue
+            return x == x.rounded() && abs(x) < 1e15 ? String(Int64(x)) : String(format: "%.2f", x)
+        case let d as Data:
+            return "<\(d.count) bytes>"
+        default:
+            return "<\(Swift.type(of: value))>"
+        }
     }
 
     /// Where anything not black is, on a 100 x 100 grid of spots: "lit x 0.30-0.70 y 0.00-1.00".
@@ -459,22 +524,30 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         }
     }
 
-    /// One whole picture for the geometry check, at most 1200 pixels on its long side, and a log line about it.
-    private func saveGeometry(_ pixels: CVImageBuffer, note: String, label: String) {
-        guard let folder = geometryFolder, geometrySaved < 200 else { return }
+    /// The whole picture and, except for "changed", the screen's part of it turned by any orientation attached
+    /// ("-screen"), at most 1200 pixels on the long side; a log line with what was attached when it changed.
+    private func save(_ frame: Frame, note: String, turn: Turn?, label: String) {
+        guard let folder = geometryFolder, geometrySaved < 300 else { return }
         geometrySaved += 1
-        let name = String(format: "%03d-%@.jpg", geometrySaved, label)
+        let name = String(format: "%03d-%@", geometrySaved, label)
+        write(CIImage(cvPixelBuffer: frame.pixels), to: folder.appendingPathComponent(name + ".jpg"))
+        if label != "changed" {
+            write(Self.picture(frame, orientation: turn?.orientation), to: folder.appendingPathComponent(name + "-screen.jpg"))
+        }
+        let shown = note == loggedNote ? "attachments as before" : note
+        loggedNote = note
+        DebugLog.write("geometry: \(name) \(Self.litBox(frame.pixels)), orientation \(turn.map { "\($0.key)=\($0.orientation.rawValue)" } ?? "none attached") | \(shown)")
+    }
+
+    private func write(_ image: CIImage, to url: URL) {
         autoreleasepool {
-            let image = CIImage(cvPixelBuffer: pixels)
             let scale = min(1, 1200 / max(image.extent.width, image.extent.height))
             let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             guard let cg = context.createCGImage(small, from: small.extent),
-                  let dest = CGImageDestinationCreateWithURL(folder.appendingPathComponent(name) as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
-            else { return }
+                  let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
             CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
             CGImageDestinationFinalize(dest)
         }
-        DebugLog.write("geometry: \(name) \(Self.litBox(pixels)) | \(note)")
     }
 }
 

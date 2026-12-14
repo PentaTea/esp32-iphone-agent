@@ -2,12 +2,13 @@ import SwiftUI
 import UIKit
 
 /// Settings › Screen geometry check: a measurement, not a feature. It settles, for each way the phone is held (a
-/// foldable's inner screen upright and sideways, its outer screen), the two facts every tap rests on: where the
-/// board's absolute pointer lands for a given coordinate, and where the screen sits in the phone's own capture.
-/// With the screen shared, the board first clicks five spots on this page (each click's arrival is logged in this
-/// page's points), then for three minutes moves the pointer over the same spots every few seconds, without
-/// clicking, while the phone is turned and folded in other apps. Whole capture pictures go to
-/// Documents/logs/geometry; the debug log has the "geometry:" lines.
+/// foldable's inner screen in all four directions, its outer screen), the two facts every tap rests on: where the
+/// board's absolute pointer lands for a given coordinate, and how the screen sits in the phone's own capture
+/// (where, and turned how). With the screen shared, the board first clicks five spots on this page (each click's
+/// arrival is logged in this page's points), then for four minutes moves the pointer to two corners every few
+/// seconds, without clicking, while the phone is turned and folded in other apps. Each time, the whole capture
+/// picture and the screen's part of it (turned by any orientation ScreenCaptureKit attached) go to
+/// Documents/logs/geometry; the debug log has the "geometry:" lines with everything attached to the frames.
 @available(iOS 27.0, *)
 struct GeometryCheckView: View {
     @ObservedObject var app: AppModel
@@ -18,6 +19,8 @@ struct GeometryCheckView: View {
     @State private var stopRequested = false
     static let spots: [(String, Double, Double)] = [("center", 0.5, 0.5), ("top-left", 0.15, 0.15), ("top-right", 0.85, 0.15),
                                                     ("bottom-right", 0.85, 0.85), ("bottom-left", 0.15, 0.85)]
+    /// Two corners: together they tell every turn and mirror of the screen in the capture apart.
+    static let corners: [(String, Double, Double)] = [("top-left", 0.15, 0.15), ("top-right", 0.85, 0.15)]
 
     var body: some View {
         ZStack {
@@ -71,18 +74,18 @@ struct GeometryCheckView: View {
         }
         aimed = ""
         note = """
-        接下来 3 分钟内，每种拿法各保持约 20 秒：
-        1. 内屏竖屏（主屏幕或任意 App）
-        2. 内屏横屏：先在一个能转横屏的 App 里（如 Safari、照片），再在一个不能转的 App 里（如美团）
-        3. 合上，用外屏
-        指针每隔几秒会自己移动到五个位置，只移动不点击；它移动时请不要碰屏幕。做完回到这里点“停止”。
+        接下来 4 分钟：
+        1. 内屏展开，四个方向各拿 10 秒：正着竖、向左横、倒着竖、向右横。可以留在这页，也可以去主屏幕或别的 App。
+        2. 合上用外屏，四个方向也各拿 10 秒，转不过去的方向就跳过。
+        不要按锁屏键，一锁屏录制就停了。合上后如果录屏停了，就在外屏上打开 FastPhone 再开一次检测。
+        指针每隔几秒会自己移到左上角和右上角，只移不点。做完回到这里点“停止”，或者等它自己结束。
         """
         let began = now()
         var round = 0
-        while !stopRequested, now() - began < 180, !Task.isCancelled {
+        while !stopRequested, now() - began < 240, !Task.isCancelled {
             round += 1
             Self.logScreen("round \(round)")
-            for (name, x, y) in Self.spots where !stopRequested {
+            for (name, x, y) in Self.corners where !stopRequested {
                 do { try await app.pointer.point(x, y) } catch {
                     DebugLog.write("geometry: move \(name) failed: \(error.localizedDescription)")
                     break
@@ -90,7 +93,7 @@ struct GeometryCheckView: View {
                 try? await Task.sleep(nanoseconds: 700_000_000)
                 capture.saveGeometry("r\(round)-\(name)")
             }
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
         }
         Self.logScreen("end")
         note = "完成。告诉 Claude 检测做完了。"
