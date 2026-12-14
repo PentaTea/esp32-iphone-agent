@@ -44,6 +44,7 @@ extension AgentLoop {
         for step in 1...max(stepLimit, 1) {
             try Task.checkCancellation()
             try screen.checkAvailability()
+            StepWaits.reset()  // per step, as AgentLoop.step: a screen that kept moving caps the waits of its own step only
             // 1. look: the frame the last action's settle left (afterAction), or the current one at the start; with the
             // detector, as a numbered list of its elements and a small screenshot (ScreenElements)
             let t0 = now()
@@ -118,9 +119,11 @@ extension AgentLoop {
                 await screen.afterAction(since: sent, ignoring: [], busy: [])
             }
             let act = sent - t2, settle = now() - sent
+            // when the screen last changed (the capture sends frames only then): the rest of `settle` was waiting
+            let changed = acted > 0 && screen.capturedAt > sent ? String(format: ", last change at %.2f s", screen.capturedAt - sent) : ""
             totals.shot += shot; totals.model += model; totals.act += act; totals.settle += settle
-            DebugLog.write(String(format: "fast step %d at %.1f s: shot %.2f s, model %.2f s (%@), act %.2f s, settle %.2f s, %d actions",
-                                  step, now() - began, shot, model, server, act, settle, acted))
+            DebugLog.write(String(format: "fast step %d at %.1f s: shot %.2f s, model %.2f s (%@), act %.2f s, settle %.2f s%@, %d actions",
+                                  step, now() - began, shot, model, server, act, settle, changed, acted))
         }
         record(nil, ["action": .str("fail"), "reason": .str(Self.stepLimitReason)])
     }
