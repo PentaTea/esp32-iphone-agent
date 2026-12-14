@@ -17,7 +17,7 @@ struct ScreenElement: Sendable {
 /// goes to that element's center. Why: on Meituan (2026-12-14) inkling-2-small read the screen right but put 7 taps
 /// one row above the 草莓 chip it named and one on a product's title instead of its "+". Offline, on three of that
 /// run's screens, it picked the right element 23 times of 24 given this list and a screenshot cut to 240-360 px
-/// wide (the list carries the text, the picture only what icons look like), so a step sends 15-30 KB, not ~100 KB.
+/// wide (the list carries the text, the picture only what icons look like), so a step sends far less than ~100 KB.
 /// A screen as ScreenElements.read made it: its elements, and what they were made from (the detector's boxes,
 /// Vision's lines, the pointer left out), which the run's trace keeps so a step can be replayed offline.
 struct ScreenRead: Sendable {
@@ -42,8 +42,11 @@ struct ScreenRead: Sendable {
 }
 
 enum ScreenElements {
-    /// The long side of the screenshot sent with the list (270x384 portrait).
-    static let longSide = 384
+    /// The long side of the screenshot sent with the list (540x768 portrait, ~35 KB). At 384 px the model misread
+    /// what was on screen: replaying 6 wrong steps of four runs (2026-12-14) 3 times each, it got 7 of 18 right at
+    /// 384, 15 at 768 and 15 at 1024 (whether a keyboard was up, a field that already held text, a contact in the
+    /// keyboard's candidate bar taken for a search result), for ~200 more input tokens a step.
+    static let longSide = 768
 
     /// Whether screens can be read this way: the detector is bundled (scripts/fetch-detector.sh), the iPhone runs
     /// iOS 18 or later (two input sizes in one model), and it loaded. The first call ever compiles it (kept across
