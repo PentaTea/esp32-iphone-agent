@@ -109,6 +109,47 @@ enum ScreenElements {
     }
 }
 
+/// Reads each new frame while an action's result settles, one at a time, so that by the time the screen stands still
+/// its read (the detector and Vision, run together) is usually done: the read overlaps the settle wait's quiet 0.5 s
+/// (VideoFeed.settled) instead of following it. Only a read of the very frame the step looks at is used.
+@MainActor final class ReadAhead {
+    typealias Read = (elements: [ScreenElement], note: String)
+    private var reading: (frame: Data, task: Task<Read?, Never>)?
+    private var follower: Task<Void, Never>?
+
+    /// Read the frames `screen` shows from now on, not the one it shows now (the action's result is not on it yet).
+    /// `pointer`: where the action left the mouse pointer (ScreenElements.read).
+    func follow(_ screen: ScreenSource, pointer: CGPoint?) {
+        stop()
+        let before = screen.frame
+        follower = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if let jpeg = screen.frame, jpeg != before, jpeg != self.reading?.frame, let image = ScreenElements.image(jpeg) {
+                    let task = Task.detached(priority: .userInitiated) { await ScreenElements.read(image, pointer: pointer) }
+                    self.reading = (jpeg, task)
+                    _ = await task.value
+                } else {
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                }
+            }
+        }
+    }
+
+    /// The read of `jpeg` if one was started for it, once it is done; nil if none was. Reading stops.
+    func take(_ jpeg: Data) async -> Read? {
+        stop()
+        defer { reading = nil }
+        guard let r = reading, r.frame == jpeg else { return nil }
+        return await r.task.value
+    }
+
+    func stop() {
+        follower?.cancel()
+        follower = nil
+    }
+}
+
 /// Microsoft OmniParser v2's interactable-element detector (icon_detect_v3, YOLOv9-E, MIT), as the Core ML package
 /// with 8-bit weights from 1of2/omniparser-v2-coreml-w8 (scripts/fetch-detector.sh). One class ("something you can
 /// act on"); input a 1280x1280 letterbox, the screenshot in its top-left corner on gray 114; output, per grid cell of

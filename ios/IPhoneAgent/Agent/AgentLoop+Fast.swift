@@ -39,6 +39,8 @@ extension AgentLoop {
         DebugLog.write(numbered ? "fast: each screen goes as its numbered elements and a \(ScreenElements.longSide) px screenshot"
                                 : "fast: no element detector, so each screen goes as the full screenshot")
         var pointer: CGPoint?  // where the last action left the mouse pointer, as a fraction of the screen
+        let ahead = ReadAhead()  // reads the frames that come while an action's result settles
+        defer { ahead.stop() }
         for step in 1...max(stepLimit, 1) {
             try Task.checkCancellation()
             try screen.checkAvailability()
@@ -49,14 +51,17 @@ extension AgentLoop {
             var elements: [ScreenElement] = [], space = (w, h)  // the pixels the model's x, y are in
             var parts: [FastJSON] = [["type": "text", "text": "Step \(step). Current screen:"]]
             var bytes = jpeg.count
-            if numbered, let image = ScreenElements.image(jpeg), let read = await ScreenElements.read(image, pointer: pointer),
-               let small = ScreenElements.small(jpeg) {
+            var read = numbered ? await ahead.take(jpeg) : nil
+            let early = read != nil
+            if numbered, read == nil, let image = ScreenElements.image(jpeg) { read = await ScreenElements.read(image, pointer: pointer) }
+            if let read, let small = ScreenElements.small(jpeg) {
                 elements = read.elements; space = (small.width, small.height); bytes = small.jpeg.count
                 let list = ScreenElements.listing(elements, frame: CGSize(width: w, height: h),
                                                   sent: CGSize(width: small.width, height: small.height))
                 parts += [["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + small.jpeg.base64EncodedString()]],
                           ["type": "text", "text": "Elements (number, text or icon/img, center x,y):\n" + list]]
-                DebugLog.write(String(format: "fast step %d screen: %@; sent %dx%d %.0f KB and a %d B list", step, read.note,
+                DebugLog.write(String(format: "fast step %d screen%@: %@; sent %dx%d %.0f KB and a %d B list", step,
+                                      early ? " (read while it settled)" : "", read.note,
                                       small.width, small.height, Double(small.jpeg.count) / 1024, list.utf8.count))
             } else {
                 parts.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + jpeg.base64EncodedString()]])
@@ -108,7 +113,10 @@ extension AgentLoop {
             }
             // the screen once it shows what the actions did (Screen Recording sends frames only when it changes)
             let sent = now()
-            if acted > 0 { await screen.afterAction(since: sent, ignoring: [], busy: []) }
+            if acted > 0 {
+                if numbered { ahead.follow(screen, pointer: pointer) }
+                await screen.afterAction(since: sent, ignoring: [], busy: [])
+            }
             let act = sent - t2, settle = now() - sent
             totals.shot += shot; totals.model += model; totals.act += act; totals.settle += settle
             DebugLog.write(String(format: "fast step %d at %.1f s: shot %.2f s, model %.2f s (%@), act %.2f s, settle %.2f s, %d actions",
