@@ -18,8 +18,11 @@ targets:
       properties:
         CFBundleDisplayName: Capture Probe
         UILaunchScreen: {}
-        # The one thing that lets ScreenCaptureKit keep running while another app is in front.
-        UIBackgroundModes: [screen-capture]
+        # screen-capture is meant to keep ScreenCaptureKit running while another app is in front; one device report
+        # says the app is suspended anyway. bluetooth-central plus the board's 1 s status notifications is what the
+        # agent app will have, so the probe can test both (Board button).
+        UIBackgroundModes: [screen-capture, bluetooth-central]
+        NSBluetoothAlwaysUsageDescription: The probe connects to the ESP32 board to see whether its heartbeat keeps the app awake.
         UISupportedInterfaceOrientations:
           [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad:

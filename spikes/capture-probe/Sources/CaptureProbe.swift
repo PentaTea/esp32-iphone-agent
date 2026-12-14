@@ -7,6 +7,7 @@
 // before coming back is shown too: it should be the other app's screen.
 // Picker and stream calls follow ios/IPhoneAgent/Video/ScreenCaptureFeed.swift, which works on device.
 
+import CoreBluetooth
 import CoreImage
 import CoreMedia
 import ImageIO
@@ -38,6 +39,7 @@ struct ProbeView: View {
                         .buttonStyle(.borderedProminent)
                     Button("Report") { probe.report() }.buttonStyle(.bordered)
                     Button("JPEG test") { probe.jpegTest() }.buttonStyle(.bordered)
+                    Button(probe.board.connected ? "Board ✓" : "Board") { probe.board.connect() }.buttonStyle(.bordered)
                 }
                 Text(probe.status).font(.footnote.monospaced())
                 ForEach(Array(probe.lines.enumerated()), id: \.offset) { _, l in
@@ -96,7 +98,53 @@ final class Callbacks: NSObject, SCContentSharingPickerObserver, SCStreamDelegat
     }
 }
 
+/// Connects to the ESP32 board and subscribes to its 1 s status heartbeat (BoardProtocol.swift: service …0000,
+/// status …0003). With bluetooth-central, each notification may keep the app from being suspended.
+final class Board: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
+    static func uuid(_ suffix: String) -> CBUUID { CBUUID(string: "6e400001-a9e8-4b1b-9c39-6d6f8a3c" + suffix) }
+    static let service = uuid("0000"), status = uuid("0003")
+    private var central: CBCentralManager?
+    private var peripheral: CBPeripheral?
+    private(set) var connected = false
+    private(set) var notifications: [Double] = []
+    var log: (String) -> Void = { _ in }
+
+    func connect() {
+        if central == nil { central = CBCentralManager(delegate: self, queue: .main) } else { scan() }
+    }
+    private func scan() {
+        guard central?.state == .poweredOn else { return }
+        log("board: scanning"); central?.scanForPeripherals(withServices: [Self.service])
+    }
+    func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        if c.state == .poweredOn { scan() } else { log("board: bluetooth state \(c.state.rawValue)") }
+    }
+    func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
+        c.stopScan(); peripheral = p; p.delegate = self
+        log("board: found \(p.name ?? "board"), connecting"); c.connect(p)
+    }
+    func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+        connected = true; log("board: connected"); p.discoverServices([Self.service])
+    }
+    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        log("board: connect failed \(error.map(Probe.describe) ?? "")")
+    }
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        connected = false; log("board: disconnected \(error.map(Probe.describe) ?? "")")
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        for s in p.services ?? [] where s.uuid == Self.service { p.discoverCharacteristics([Self.status], for: s) }
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        for ch in s.characteristics ?? [] where ch.uuid == Self.status { p.setNotifyValue(true, for: ch); log("board: subscribed to status") }
+    }
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
+        notifications.append(now())
+    }
+}
+
 @MainActor final class Probe: ObservableObject {
+    let board = Board()
     @Published var lines: [String] = []
     @Published var status = ""
     @Published var capturing = false
@@ -111,6 +159,7 @@ final class Callbacks: NSObject, SCContentSharingPickerObserver, SCStreamDelegat
 
     init() {
         callbacks.owner = self
+        board.log = { [weak self] s in Task { @MainActor in self?.log(s); self?.objectWillChange.send() } }
         status = "picker available: \(SCContentSharingPicker.shared.isAvailable)  idiom: \(UIDevice.current.userInterfaceIdiom == .pad ? "pad" : "phone")  iOS \(UIDevice.current.systemVersion)"
         Task { [weak self] in
             while true {
@@ -197,8 +246,9 @@ final class Callbacks: NSObject, SCContentSharingPickerObserver, SCStreamDelegat
             var beatGap = 0.0, pb = a
             for x in bs { beatGap = max(beatGap, x - pb); pb = x }
             beatGap = max(beatGap, end - pb)
-            log(String(format: "background %.0f s: %d frames, longest frame gap %.1f s, longest heartbeat gap %.1f s%@",
-                       end - a, inside.count, gap, beatGap, beatGap > 3 ? "  ← app was suspended" : ""))
+            let notes = board.notifications.filter { $0 >= a && $0 <= end }.count
+            log(String(format: "background %.0f s: %d frames, longest frame gap %.1f s, longest heartbeat gap %.1f s, board notifications %d%@",
+                       end - a, inside.count, gap, beatGap, notes, beatGap > 3 ? "  ← app was suspended" : ""))
         }
         if !snap.delays.isEmpty {
             let d = snap.delays.sorted()
