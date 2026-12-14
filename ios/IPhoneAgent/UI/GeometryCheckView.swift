@@ -7,8 +7,9 @@ import UIKit
 /// (where, and turned how). With the screen shared, the board first clicks five spots on this page (each click's
 /// arrival is logged in this page's points), then for four minutes moves the pointer to two corners every few
 /// seconds, without clicking, while the phone is turned and folded in other apps. Each time, the whole capture
-/// picture and the screen's part of it (turned by any orientation ScreenCaptureKit attached) go to
-/// Documents/logs/geometry; the debug log has the "geometry:" lines with everything attached to the frames.
+/// picture and what the agent sees of it (the screen's part, turned upright) go to Documents/logs/geometry; the
+/// debug log has the "geometry:" lines with everything attached to the frames. Folding the phone ends the sharing
+/// (iPhone19,4, iOS 27.2.1): measure the outer screen with a check started on it.
 @available(iOS 27.0, *)
 struct GeometryCheckView: View {
     @ObservedObject var app: AppModel

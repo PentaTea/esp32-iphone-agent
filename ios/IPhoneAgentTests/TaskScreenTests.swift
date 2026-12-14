@@ -112,6 +112,15 @@ import XCTest
                                                   scale: 0, width: 1366, height: 1366))
     }
 
+    func testUprightTurnsBackTheStatedOrientation() throws {
+        guard #available(iOS 27.0, *) else { throw XCTSkip("Requires iOS 27") }
+        // iPhone19,4 inner screen (2026-12-14): 3 upright, 1 upside down, 6 and 8 sideways
+        XCTAssertEqual(ScreenCaptureFeed.upright(.up), .up)
+        XCTAssertEqual(ScreenCaptureFeed.upright(.down), .down)
+        XCTAssertEqual(ScreenCaptureFeed.upright(.right), .left)
+        XCTAssertEqual(ScreenCaptureFeed.upright(.left), .right)
+    }
+
     func testWaitingForFrameReportsStoppedCapture() async throws {
         guard #available(iOS 27.0, *) else { throw XCTSkip("Requires iOS 27") }
         let capture = ScreenCaptureFeed()

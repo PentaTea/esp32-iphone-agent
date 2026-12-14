@@ -75,6 +75,19 @@ struct ScreenCaptureError: LocalizedError {
         return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
+    /// How to turn a frame so the screen is upright as the user sees it, from the orientation the frame carries
+    /// (`SCStreamUpdateFrameVideoOrientation`, an EXIF value, among the sample buffer's own attachments). The
+    /// picture holds the panel in its fixed direction, and that value says how the screen is turned in it: turning
+    /// by its inverse makes it upright (iPhone19,4 inner screen, 2026-12-14: 3 held upright, 1 upside down, 6 and 8
+    /// sideways; every turned picture was upright, and the absolute pointer's corners landed in their corners).
+    nonisolated static func upright(_ stated: CGImagePropertyOrientation) -> CGImagePropertyOrientation {
+        switch stated {
+        case .right: return .left
+        case .left: return .right
+        default: return stated  // the others are their own inverse
+        }
+    }
+
     init(controlLink: @escaping () -> Bool = { true }) {
         self.controlLink = controlLink
         super.init()
@@ -323,9 +336,9 @@ private final class CaptureCallbacks: NSObject, SCContentSharingPickerObserver, 
 @available(iOS 27.0, *)
 private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     struct Image: Sendable { let jpeg: Data; let size: CGSize; let capturedAt: Double }
-    /// A frame on its way to JPEG: its pixels, where the screen is in them (nil: all of them), and when it was shown.
-    struct Frame { let pixels: CVImageBuffer; let screen: CGRect?; let capturedAt: Double }
-    typealias Turn = (key: String, orientation: CGImagePropertyOrientation)
+    /// A frame on its way to JPEG: its pixels, where the screen is in them (nil: all of them), how to turn that part
+    /// upright (ScreenCaptureFeed.upright), and when it was shown.
+    struct Frame { let pixels: CVImageBuffer; let screen: CGRect?; let turn: CGImagePropertyOrientation; let capturedAt: Double }
     static let contentRectKey = SCStreamFrameInfo(rawValue: "SCStreamUpdateFrameContentRect")
     static let resolutionKey = SCStreamFrameInfo(rawValue: "SCStreamUpdateFrameDisplayResolution")
     let queue = DispatchQueue(label: "screen.capture", qos: .userInitiated)
@@ -333,6 +346,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     private let publish: @Sendable (Image) -> Void
     private let unavailable: @Sendable () -> Void
     private var lastScreen: CGRect?? = .none
+    private var lastStated: CGImagePropertyOrientation?
     // Screen geometry check: whole pictures and everything attached to them (queue only).
     private var geometryFolder: URL?
     private var geometrySignature = ""
@@ -340,7 +354,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     private var changedSaved = 0
     private var changedAt = -Double.infinity
     private var loggedNote = ""
-    private var latest: (frame: Frame, note: String, turn: Turn?)?
+    private var latest: (frame: Frame, note: String)?
     private var wasUnavailable = false
     private var enabled = true
     private lazy var throttle = FrameThrottle<Frame>(queue: queue, interval: 0.25) { [weak self] frame in
@@ -358,7 +372,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         }
     }
     func saveLatest(_ label: String) {
-        queue.async { [self] in if let latest { save(latest.frame, note: latest.note, turn: latest.turn, label: label) } }
+        queue.async { [self] in if let latest { save(latest.frame, note: latest.note, label: label) } }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -385,11 +399,18 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
                                                 $0.minX, $0.maxX, $0.minY, $0.maxY, width, height) }
                            ?? "capture: the screen fills the \(width)x\(height) picture")
         }
+        let stated = (CMGetAttachment(sample, key: "SCStreamUpdateFrameVideoOrientation" as CFString, attachmentModeOut: nil) as? NSNumber)
+            .flatMap { CGImagePropertyOrientation(rawValue: $0.uint32Value) } ?? .up
+        if stated != lastStated {
+            lastStated = stated
+            DebugLog.write("capture: the screen's orientation in the picture is \(stated.rawValue): turning it by \(ScreenCaptureFeed.upright(stated).rawValue)")
+        }
         // SDK declares displayTime as mach absolute time. Convert using CoreMedia's host clock,
         // then map into the wall clock used by HID actions. A missing/invalid clock never looks fresh.
         let displayed = CMClockMakeHostTimeFromSystemUnits(raw.uint64Value).seconds
         let valid = displayed.isFinite && displayed > 0 && displayed <= host + 0.05
-        let frame = Frame(pixels: pixels, screen: screen, capturedAt: valid ? wall + min(0, displayed - host) : 0)
+        let frame = Frame(pixels: pixels, screen: screen, turn: ScreenCaptureFeed.upright(stated),
+                          capturedAt: valid ? wall + min(0, displayed - host) : 0)
         if geometryFolder != nil { observe(sample, info: info, frame: frame) }
         if valid { throttle.submit(frame) }
     }
@@ -407,13 +428,13 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         }
     }
 
-    /// The screen's part of the frame (Core Image's origin is bottom-left), turned by `orientation` if given.
-    static func picture(_ frame: Frame, orientation: CGImagePropertyOrientation? = nil) -> CIImage {
+    /// The screen's part of the frame (Core Image's origin is bottom-left), turned upright.
+    static func picture(_ frame: Frame) -> CIImage {
         var image = CIImage(cvPixelBuffer: frame.pixels)
         if let r = frame.screen {
             image = image.cropped(to: CGRect(x: r.minX, y: image.extent.height - r.maxY, width: r.width, height: r.height))
         }
-        if let orientation { image = image.oriented(orientation) }
+        if frame.turn != .up { image = image.oriented(frame.turn) }
         return image
     }
 
@@ -440,31 +461,17 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         let screen = frame.screen.map { String(format: "x %.0f-%.0f y %.0f-%.0f", $0.minX, $0.maxX, $0.minY, $0.maxY) } ?? "all"
         let note = "\(CVPixelBufferGetWidth(frame.pixels))x\(CVPixelBufferGetHeight(frame.pixels)) screen \(screen) "
             + dicts.map { "\($0.0)\(Self.flat($0.1, skipping: Self.varies))" }.joined(separator: " ")
-        let turn = Self.orientation(in: dicts)
-        latest = (frame, note, turn)
+        latest = (frame, note)
         let t = ProcessInfo.processInfo.systemUptime
         if note != geometrySignature, t - changedAt >= 1, changedSaved < 60 {
             geometrySignature = note; changedAt = t; changedSaved += 1
-            save(frame, note: note, turn: turn, label: "changed")
+            save(frame, note: note, label: "changed")
         }
     }
 
     /// Keys whose values change with every frame.
     static func varies(_ key: String) -> Bool {
         ["Time", "Latency", "Dirty", "ID", "Seed"].contains { key.contains($0) }
-    }
-
-    /// An orientation among the attachments: a key naming one, with an EXIF orientation (1-8) for its value.
-    static func orientation(in dicts: [(String, NSDictionary)]) -> Turn? {
-        for (name, d) in dicts {
-            for pair in d {
-                let key = "\(pair.key)"
-                guard key.range(of: "orientation", options: .caseInsensitive) != nil, let n = pair.value as? NSNumber,
-                      (1...8).contains(n.intValue), let o = CGImagePropertyOrientation(rawValue: n.uint32Value) else { continue }
-                return ("\(name).\(key)", o)
-            }
-        }
-        return nil
     }
 
     /// A stable one-line form of attachment values: keys sorted, numbers to 2 places, objects by their type.
@@ -524,19 +531,19 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         }
     }
 
-    /// The whole picture and, except for "changed", the screen's part of it turned by any orientation attached
-    /// ("-screen"), at most 1200 pixels on the long side; a log line with what was attached when it changed.
-    private func save(_ frame: Frame, note: String, turn: Turn?, label: String) {
+    /// The whole picture and, except for "changed", what the agent sees of it ("-screen": the screen's part, turned
+    /// upright), at most 1200 pixels on the long side; a log line with what was attached when it changed.
+    private func save(_ frame: Frame, note: String, label: String) {
         guard let folder = geometryFolder, geometrySaved < 300 else { return }
         geometrySaved += 1
         let name = String(format: "%03d-%@", geometrySaved, label)
         write(CIImage(cvPixelBuffer: frame.pixels), to: folder.appendingPathComponent(name + ".jpg"))
         if label != "changed" {
-            write(Self.picture(frame, orientation: turn?.orientation), to: folder.appendingPathComponent(name + "-screen.jpg"))
+            write(Self.picture(frame), to: folder.appendingPathComponent(name + "-screen.jpg"))
         }
         let shown = note == loggedNote ? "attachments as before" : note
         loggedNote = note
-        DebugLog.write("geometry: \(name) \(Self.litBox(frame.pixels)), orientation \(turn.map { "\($0.key)=\($0.orientation.rawValue)" } ?? "none attached") | \(shown)")
+        DebugLog.write("geometry: \(name) \(Self.litBox(frame.pixels)), turned by \(frame.turn.rawValue) | \(shown)")
     }
 
     private func write(_ image: CIImage, to url: URL) {
