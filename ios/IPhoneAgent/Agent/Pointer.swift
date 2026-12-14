@@ -952,7 +952,10 @@ import UIKit
     /// Only the Home key first, never goHome's flick: on the Home Screen the key changes nothing, and the flick
     /// then opened the App Switcher (2026-11-06). Spotlight opens from any app anyway.
     /// The results show up a moment after the name: wait for them (2026-11-06, Brain task #885).
-    func openApp(_ name: String) async throws -> OpenResult {
+    func openApp(_ name: String) async throws -> OpenResult { try await openApp(name, handsOver: false) }
+
+    /// handsOver: the model picks the app in Spotlight's results (AppOpener.handsOver).
+    func openApp(_ name: String, handsOver: Bool) async throws -> OpenResult {
         guard !name.isEmpty else { throw DeviceError(message: "open needs an app name") }
         // this app in front: its scheme goes straight there; in the background iOS opens no URL, so Spotlight
         if ownAppInFront?() == true, let openByScheme, await openByScheme(name) {
@@ -1020,6 +1023,7 @@ import UIKit
             guard let self, let screen, screen.live else { return nil }
             return await screen.fresh(since: now() + delay, timeout: delay + 1.5)
         }
+        opener.handsOver = handsOver
         let result = try await opener.open(name)
         log("open \(name): \(result.rawValue)")
         return result

@@ -115,9 +115,10 @@ extension AgentLoop {
                         if let at { pointer = at }
                         outs.append("\(type): \(ok ? "ok" : "FAILED")" + (out.isEmpty ? "" : " (\(out))"))
                         if !ok { break }
-                        // after typing the model looks first: at what went in and, on a Chinese keyboard, its candidates
-                        if type == "type", !elements.isEmpty, i < actions.count - 1 {
-                            outs.append("the rest of this call was not run: check the field first")
+                        // after typing the model looks first: at what went in and, on a Chinese keyboard, its candidates;
+                        // after an open at the new screen (the numbers in the rest of the call were the old screen's)
+                        if type == "type" && !elements.isEmpty || type == "open", i < actions.count - 1 {
+                            outs.append("the rest of this call was not run: " + (type == "open" ? "look at the new screen first" : "check the field first"))
                             break
                         }
                     }
@@ -225,8 +226,10 @@ extension AgentLoop {
             case "open":
                 let app = a["app"] as? String ?? ""
                 step["app"] = .str(app)
-                let r = try await phone.openApp(app)
+                let r = try await phone.openApp(app, handsOver: true)
+                step["opened"] = .str(r.rawValue)
                 record(shot, step)
+                if r == .shown { return (true, "Spotlight is up with \(app) typed: tap the app itself (its icon), not a web search", nil) }
                 return ([.opened, .already, .unchecked].contains(r), r.rawValue, nil)
             case "wait":
                 let ms = min(a["ms"] as? Int ?? 500, 5000)

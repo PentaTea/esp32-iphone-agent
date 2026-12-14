@@ -8,6 +8,7 @@ enum OpenResult: String {
     case unchecked  // no live screen: the keys went out, nothing was read back
     case store = "app_store"  // its App Store page came up instead: not installed; sent home (AppOpener.storePage)
     case failedBefore = "failed_before"  // this name failed to open twice in this run already: not tried again (OpenRetry)
+    case shown = "spotlight"  // Spotlight is up with the name typed, for the model to tap the app (AppOpener.handsOver)
 }
 
 /// The same name after two opens of it failed in this run is not searched for again: the model opened 时钟 7 times
@@ -71,6 +72,10 @@ enum OpenRetry {
     /// The clock for `budget` (seconds).
     var clock: () -> Double = { CFAbsoluteTimeGetCurrent() }
     var log: (String) -> Void = { DebugLog.write($0) }
+    /// The fast loop: where this would pick a listed row itself (a result tapped by its text, or Return with no Top Hit
+    /// read) it stops, Spotlight up, and the model, which sees the icons, taps the app. On iOS 27 it tapped "Safari"
+    /// on a web search row as the app and pressed Return: Google opened, searching "Safari" (2026-12-14).
+    var handsOver = false
     static let tries = 2
     static let relooks = 2
     /// The whole open: no new try and no tap on a listed result after this many seconds; the model decides then
@@ -332,6 +337,10 @@ enum OpenRetry {
                 }
                 for spot in spots.prefix(2) {
                     if entered > 0 || round > 0, let came = try await cameUp(shown, spotlight: results, home: homeFrame, name, shows, typed) { return came }
+                    if handsOver {
+                        log("open \(name) via Spotlight: typed, listed; the model taps the app")
+                        return .shown
+                    }
                     log("open \(name) via Spotlight: typed, result row read at (\(fmt(spot.x)),\(fmt(spot.y))) → tapped")
                     try await tapAt?(spot)
                     guard let now = await look() else { return .unchecked }
@@ -358,6 +367,10 @@ enum OpenRetry {
                 // the tap changed Spotlight (a keyboard candidate committed the pinyin, 2026-11-25): read its new
                 // results first; Return there opened whatever came first, a web suggestion for an app not installed
                 if changed { continue }
+                if handsOver {
+                    log("open \(name) via Spotlight: \(spots.isEmpty ? "not read in the results" : "still on Spotlight"); the model looks")
+                    return .shown
+                }
                 log("open \(name) via Spotlight: \(spots.isEmpty ? "not listed" : "still on Spotlight") → enter")
                 try await key("enter")  // opens the top hit, or commits letters still composing
                 guard let now = await look() else { return .unchecked }

@@ -27,6 +27,8 @@ import Foundation
     /// The Home key alone, never a flick after it.
     func homeKey() async throws
     func openApp(_ name: String) async throws -> OpenResult
+    /// handsOver: stop with Spotlight up instead of picking a listed row (AppOpener.handsOver).
+    func openApp(_ name: String, handsOver: Bool) async throws -> OpenResult
     func goBack() async throws
     func reset() async throws
     /// Where the pointer really is after a tap that changed nothing (pixels only, learned for later taps).
@@ -39,6 +41,7 @@ extension Pointer: Gestures {}
 
 extension Gestures {
     func tapKey(_ x: Double, _ y: Double) async throws { try await tap(x, y, aim: false) }  // fakes: a plain tap
+    func openApp(_ name: String, handsOver: Bool) async throws -> OpenResult { try await openApp(name) }  // fakes
     func landing(_ x: Double, _ y: Double) async -> CGPoint? { nil }  // fakes and boards that can't see the pointer
     func pointerSeen(near p: CGPoint) async -> Bool? { nil }
     func homeKey() async throws { try await goHome(again: false) }  // fakes

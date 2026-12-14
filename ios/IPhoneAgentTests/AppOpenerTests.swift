@@ -192,6 +192,36 @@ import XCTest
         }
     }
 
+    /// The fast loop (handsOver): a listed row is neither tapped nor opened with Return; Spotlight stays up for the
+    /// model, which sees the icons (2026-12-14: on iOS 27 the row tapped as Safari was a web search; Google opened).
+    /// A Top Hit read as the app still opens with Return.
+    func testHandingOverLeavesAListedRowToTheModel() async throws {
+        var queue: [Data?] = [home, spotlight, spotlight]
+        var tapped = 0, sent: [String] = []
+        var opener = AppOpener(home: {}, key: { sent.append($0) }, type: { _ in }, look: { queue.isEmpty ? nil : queue.removeFirst() },
+                               read: { [home] in $0 == home ? [] : ["Notes", "Notes"] }, same: { $0 == $1 }, pause: { _ in })
+        opener.readBoxes = { _ in ([("Notes", [100, 600, 300, 640]), ("Notes from Mike", [100, 900, 500, 940])], CGSize(width: 1000, height: 2000)) }
+        opener.tapAt = { _ in tapped += 1 }
+        opener.handsOver = true
+        let result = try await opener.open("Notes")
+        XCTAssertEqual(result, .shown)
+        XCTAssertEqual(tapped, 0)
+        XCTAssertFalse(sent.contains("enter"))
+
+        var frames: [Data?] = [home, spotlight, app]
+        var keys: [String] = []
+        var topHit = AppOpener(home: {}, key: { keys.append($0) }, type: { _ in }, look: { frames.isEmpty ? nil : frames.removeFirst() },
+                               read: { [home, app] in $0 == home ? [] : $0 == app ? ["General", "Privacy"] : ["Settings", "Settings", "Top Hit"] },
+                               same: { $0 == $1 }, pause: { _ in })
+        topHit.readBoxes = { _ in ([("Top Hit", [40, 150, 300, 190]), ("Settings", [140, 400, 400, 440]), ("Settings", [140, 1100, 400, 1140])],
+                                   CGSize(width: 1000, height: 2000)) }
+        topHit.tapAt = { _ in }
+        topHit.handsOver = true
+        let opened = try await topHit.open("Settings")
+        XCTAssertEqual(opened, .opened)
+        XCTAssertEqual(keys.filter { $0 == "enter" }, ["enter"])
+    }
+
     /// The pinyin letters stayed composing and the name is only in the candidate bar: space, never a tap there
     /// (2026-11-26: the tap's pointer search and settle took 13 s). Then the web-only result says not installed.
     func testTheNameInTheCandidateBarIsPutInWithSpace() async throws {
