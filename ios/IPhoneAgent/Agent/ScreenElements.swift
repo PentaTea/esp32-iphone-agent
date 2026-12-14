@@ -117,6 +117,9 @@ enum ScreenElements {
 /// button and keyboard key; it also boxes the pointer's dot and whole cards (ScreenElements.merge drops those).
 @available(iOS 18.0, *)
 actor ElementDetector {
+    /// The input size: detect_1280, not the 4x cheaper detect_640. This package's graph, run op by op in fp16 on
+    /// four Meituan screens (2026-12-14), found 212 of the original's 217 boxes at 1280 (IoU 0.99; the 5 missing at
+    /// confidence 0.05-0.06), and at 640 only 150, with 88 others, often a line of small text cut into pieces.
     static let side = 1280
     private let model: MLModel
     private let input: String, output: String
