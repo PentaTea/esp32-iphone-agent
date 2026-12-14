@@ -98,13 +98,28 @@ extension AgentLoop {
                 switch fn["name"] as? String {
                 case "phone":
                     var outs: [String] = []
-                    for a in args["actions"] as? [[String: Any]] ?? [] {
-                        let (ok, out, at) = await fastAct(a, phone: phone, w: space.0, h: space.1, elements: elements,
-                                                          frame: (w, h), think: think, shot: acted == 0 ? jpeg : nil)
+                    let actions = args["actions"] as? [[String: Any]] ?? []
+                    var ended = now()  // when the last action went out
+                    for (i, a) in actions.enumerated() {
+                        let type = a["type"] as? String ?? "?"
+                        var on = (elements: elements, frame: (w, h))
+                        if type == "type", acted > 0, !elements.isEmpty {  // the keys as the actions before it left them
+                            await screen.afterAction(since: ended, ignoring: [], busy: [])
+                            if let f = screen.frame, let size = Self.pixelSize(f), let image = ScreenElements.image(f),
+                               let r = await ScreenElements.read(image, pointer: pointer) { on = (r.elements, size) }
+                        }
+                        let (ok, out, at) = await fastAct(a, phone: phone, w: space.0, h: space.1, elements: on.elements,
+                                                          frame: on.frame, think: think, shot: acted == 0 ? jpeg : nil)
+                        ended = now()
                         acted += 1
                         if let at { pointer = at }
-                        outs.append("\(a["type"] as? String ?? "?"): \(ok ? "ok" : "FAILED")" + (out.isEmpty ? "" : " (\(out))"))
+                        outs.append("\(type): \(ok ? "ok" : "FAILED")" + (out.isEmpty ? "" : " (\(out))"))
                         if !ok { break }
+                        // after typing the model looks first: at what went in and, on a Chinese keyboard, its candidates
+                        if type == "type", !elements.isEmpty, i < actions.count - 1 {
+                            outs.append("the rest of this call was not run: check the field first")
+                            break
+                        }
                     }
                     reply = outs.isEmpty ? "no actions" : outs.joined(separator: "; ")
                 case "done":
@@ -172,7 +187,28 @@ extension AgentLoop {
                 at = CGPoint(x: fx("x2"), y: fy("y2"))
             case "switcher":  // a slow drag up from the home bar that rests mid-screen opens the App Switcher
                 try await phone.swipe(0.5, 0.999, 0.5, 0.5, hold: true)
-            case "type":
+            case "type" where !elements.isEmpty:  // by tapping the on-screen keyboard's letters (ScreenKeyboard)
+                let text = a["text"] as? String ?? ""
+                step["text"] = .str(text)
+                let keys = ScreenKeyboard.keys(elements, width: Double(frame.0), height: Double(frame.1))
+                let (letters, left) = ScreenKeyboard.letters(text)
+                let unseen = Set(letters.filter { keys[$0] == nil }).sorted()
+                guard !keys.isEmpty, !letters.isEmpty, unseen.isEmpty else {
+                    let why = keys.isEmpty ? "no letter keyboard on screen: tap the text field first"
+                        : letters.isEmpty ? "no letters in it: tap the keys for \(left) yourself"
+                        : "no key found for " + String(unseen)
+                    step["result"] = .str(why)
+                    record(shot, step)
+                    return (false, why, nil)
+                }
+                for c in letters {
+                    let p = keys[c]!
+                    try await phone.tap(Double(p.x) / Double(frame.0), Double(p.y) / Double(frame.1), aim: false)
+                    at = CGPoint(x: Double(p.x) / Double(frame.0), y: Double(p.y) / Double(frame.1))
+                }
+                step["typed"] = .str(letters)
+                note = "tapped " + letters + (left.isEmpty ? "" : "; not typed: \"\(left)\", other keys: tap them")
+            case "type":  // no element list (no detector): the board's keyboard, as the normal run types
                 let text = a["text"] as? String ?? ""
                 step["text"] = .str(text)
                 if let rest = try await phone.type(text) {  // part of it did not go in (Pointer.type)
@@ -240,9 +276,14 @@ extension AgentLoop {
         var fields: FastJSON = [
             "type": ["type": "string", "enum": kinds] as FastJSON,
             "x": point, "y": point, "x2": point, "y2": point,
-            "text": string("for type: the text itself, Chinese as characters (西瓜, not xigua): it is entered as pinyin and "
-                           + "committed for you, so check the field on the next screen. The keyboard opens in Chinese mode; "
-                           + "leave it so (do not tap its 中/英 key)"),
+            "text": string(numbered
+                ? "for type: letters to tap on the on-screen keyboard, which must be open (tap the field first). Chinese "
+                    + "as its pinyin (草莓: caomei; characters are turned into pinyin too), then tap the right candidate. "
+                    + "Spaces, digits and punctuation are other keys: tap them yourself. A call ends after type, so you see "
+                    + "what went in"
+                : "for type: the text itself, Chinese as characters (西瓜, not xigua): it is entered as pinyin and "
+                    + "committed for you, so check the field on the next screen. The keyboard opens in Chinese mode; "
+                    + "leave it so (do not tap its 中/英 key)"),
             "app": string("for open: the app's name as on the Home Screen"),
             "flick": ["type": "boolean", "description": "for swipe: let go while still moving"] as FastJSON,
             "keys": string("for key: e.g. enter, esc, backspace, cmd+a"),
