@@ -1,0 +1,215 @@
+import Foundation
+import ImageIO
+
+/// The endpoint the fast loop calls: any OpenAI-compatible chat API with tool calls (e.g. Cerebras serving
+/// inkling-2-small, whose pixel coordinates are exact). Taken from Settings › Model when the run starts.
+struct FastModel {
+    let baseURL: String, apiKey: String, model: String
+}
+
+/// Fast loop (Settings › Fast loop): one model call per step with native tool calls; the model sees the task and
+/// the current screen only, and may put several actions in one call. Ported from fastphone.py, which ran the same
+/// loop on a Mac against the board's AirPlay picture and reached the fastest task times there. Here the screen is
+/// the phone's own (Screen Recording) and the gestures are Pointer's, so everything a run needs before its first
+/// step (the sharing picker, calibration, leaving the app) is the normal run's; only the steps differ.
+extension AgentLoop {
+    static let fastSystem = """
+    You operate a real iPhone for the user. Each turn you see the current screen.
+    Work like a capable person who wants this done fast:
+    - When you are confident what will happen, put several actions in one phone call.
+    - Report only what you can see on screen. Call done with the result when finished.
+    """
+
+    struct FastError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    func runFast(_ m: FastModel) async throws {
+        guard let phone, let screen else { throw FastError(message: "no phone or screen") }
+        var messages: [[String: Any]] = [["role": "system", "content": Self.fastSystem],
+                                         ["role": "user", "content": "Task: \(task)"]]
+        var toolsFor: (Int, Int)?, tools: [[String: Any]] = []
+        let began = now()
+        var totals = (shot: 0.0, model: 0.0, act: 0.0, settle: 0.0)
+        for step in 1...max(stepLimit, 1) {
+            try Task.checkCancellation()
+            try screen.checkAvailability()
+            // 1. look: the frame the last action's settle left (afterAction), or the current one at the start
+            let t0 = now()
+            guard let jpeg = screen.frame, let (w, h) = Self.pixelSize(jpeg) else { throw BlindError() }
+            if toolsFor.map({ $0 != (w, h) }) ?? true { tools = Self.fastTools(w, h); toolsFor = (w, h) }
+            Self.dropOldImages(&messages)
+            messages.append(["role": "user", "content": [
+                ["type": "text", "text": "Step \(step). Current screen:"],
+                ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + jpeg.base64EncodedString()]]]])
+            let shot = now() - t0
+            // 2. decide
+            let t1 = now()
+            let msg = try await Self.fastChat(m, messages: messages, tools: tools)
+            let think = (msg["reasoning"] as? String) ?? (msg["content"] as? String) ?? ""
+            let model = now() - t1
+            messages.append(msg.filter { !($0.value is NSNull) })
+            // 3. act
+            let t2 = now()
+            var acted = 0
+            let calls = msg["tool_calls"] as? [[String: Any]] ?? []
+            if calls.isEmpty { messages.append(["role": "user", "content": "Use a tool: phone or done."]) }
+            for call in calls {
+                let id = call["id"] as? String ?? ""
+                let fn = call["function"] as? [String: Any] ?? [:]
+                let args = (fn["arguments"] as? String).flatMap { $0.data(using: .utf8) }
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                var reply = "ok"
+                switch fn["name"] as? String {
+                case "phone":
+                    var outs: [String] = []
+                    for a in args["actions"] as? [[String: Any]] ?? [] {
+                        let (ok, out) = await fastAct(a, phone: phone, w: w, h: h, think: think, shot: acted == 0 ? jpeg : nil)
+                        acted += 1
+                        outs.append("\(a["type"] as? String ?? "?"): \(ok ? "ok" : "FAILED")" + (out.isEmpty ? "" : " (\(out))"))
+                        if !ok { break }
+                    }
+                    reply = outs.isEmpty ? "no actions" : outs.joined(separator: "; ")
+                case "done":
+                    record(nil, ["action": .str("done"), "answer": .str(args["result"] as? String ?? ""),
+                                 "reason": .str(String(think.prefix(300)))])
+                    DebugLog.write(String(format: "fast: done in %.1f s, %d steps (shot %.1f, model %.1f, act %.1f, settle %.1f)",
+                                          now() - began, step, totals.shot, totals.model, totals.act, totals.settle))
+                    return
+                default:
+                    reply = "unknown tool"
+                }
+                messages.append(["role": "tool", "tool_call_id": id, "content": reply])
+            }
+            // the screen once it shows what the actions did (Screen Recording sends frames only when it changes)
+            let sent = now()
+            if acted > 0 { await screen.afterAction(since: sent, ignoring: [], busy: []) }
+            let act = sent - t2, settle = now() - sent
+            totals.shot += shot; totals.model += model; totals.act += act; totals.settle += settle
+            DebugLog.write(String(format: "fast step %d at %.1f s: shot %.2f s, model %.2f s, act %.2f s, settle %.2f s, %d actions",
+                                  step, now() - began, shot, model, act, settle, acted))
+        }
+        record(nil, ["action": .str("fail"), "reason": .str(Self.stepLimitReason)])
+    }
+
+    /// One action from the model, in screenshot pixels, on the phone. Returns whether it went out and a note.
+    private func fastAct(_ a: [String: Any], phone: Gestures, w: Int, h: Int, think: String, shot: Data?) async -> (Bool, String) {
+        let fx = { (k: String) in (a[k] as? Double ?? (a[k] as? Int).map(Double.init) ?? 0) / Double(w) }
+        let fy = { (k: String) in (a[k] as? Double ?? (a[k] as? Int).map(Double.init) ?? 0) / Double(h) }
+        let type = a["type"] as? String ?? ""
+        var step: JObject = ["action": .str(type), "reason": .str(String(think.prefix(300)))]
+        do {
+            switch type {
+            case "tap":
+                step["x"] = .num(fx("x")); step["y"] = .num(fy("y"))
+                try await phone.tap(fx("x"), fy("y"), aim: false)
+            case "longpress":
+                try await phone.longPress(fx("x"), fy("y"))
+            case "swipe":
+                try await phone.swipe(fx("x"), fy("y"), fx("x2"), fy("y2"), hold: !(a["flick"] as? Bool ?? false))
+            case "switcher":  // a slow drag up from the home bar that rests mid-screen opens the App Switcher
+                try await phone.swipe(0.5, 0.999, 0.5, 0.5, hold: true)
+            case "type":
+                let text = a["text"] as? String ?? ""
+                step["text"] = .str(text)
+                if let rest = try await phone.type(text) {  // part of it did not go in (Pointer.type)
+                    step["result"] = .str("not typed: \(rest)")
+                    record(shot, step)
+                    return (false, "not typed: \(rest)")
+                }
+            case "key":
+                let keys = (a["keys"] as? String ?? "").lowercased()
+                step["keys"] = .str(keys)
+                try await phone.key(keys)
+            case "home":
+                try await phone.goHome(again: false)
+            case "open":
+                let app = a["app"] as? String ?? ""
+                step["app"] = .str(app)
+                let r = try await phone.openApp(app)
+                record(shot, step)
+                return ([.opened, .already, .unchecked].contains(r), r.rawValue)
+            case "wait":
+                let ms = min(a["ms"] as? Int ?? 500, 5000)
+                try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+            default:
+                return (false, "unknown action type \(type)")
+            }
+            record(shot, step)
+            return (true, "")
+        } catch {
+            return (false, String(error.localizedDescription.prefix(200)))
+        }
+    }
+
+    static func pixelSize(_ jpeg: Data) -> (Int, Int)? {
+        guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = p[kCGImagePropertyPixelWidth] as? Int, let h = p[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        return (w, h)
+    }
+
+    /// Only the newest screenshot is sent; older ones become a line of text (fastphone's keep_images=1).
+    static func dropOldImages(_ messages: inout [[String: Any]]) {
+        for i in messages.indices where messages[i]["role"] as? String == "user" {
+            guard let parts = messages[i]["content"] as? [[String: Any]], parts.contains(where: { $0["type"] as? String == "image_url" }) else { continue }
+            messages[i]["content"] = parts.map { $0["type"] as? String == "image_url" ? ["type": "text", "text": "(earlier screenshot)"] : $0 }
+        }
+    }
+
+    static func fastTools(_ w: Int, _ h: Int) -> [[String: Any]] {
+        let point: [String: Any] = ["type": "number"]
+        let phone: [String: Any] = [
+            "name": "phone",
+            "description": "Run these actions on the iPhone in order; you see the screen again once it has stopped changing. "
+                + "You act through a mouse pointer and a hardware keyboard plugged into the phone, not a finger: tap is a click, "
+                + "longpress holds the click, swipe drags the pointer slowly and rests before letting go (it scrolls and drags; "
+                + "with flick it lets go while moving, to throw a card away), key presses a keyboard shortcut, home goes to the "
+                + "Home Screen, open opens an app by name through Spotlight. Home leaves an app as it was: opening it again "
+                + "returns to the same page. To start an app over, close it: switcher opens the App Switcher, then swipe the "
+                + "app's card up with flick. Put several actions in one call when you are confident what each will do. "
+                + "Coordinates: x and y are pixels in the screenshot (\(w)x\(h), origin top-left).",
+            "parameters": ["type": "object", "required": ["actions"], "properties": ["actions": [
+                "type": "array", "items": ["type": "object", "required": ["type"], "properties": [
+                    "type": ["type": "string", "enum": ["tap", "longpress", "swipe", "type", "key", "home", "open", "switcher", "wait"]],
+                    "x": point, "y": point, "x2": point, "y2": point,
+                    "text": ["type": "string", "description": "for type: the text itself, Chinese as characters (西瓜, not xigua): "
+                             + "it is entered as pinyin and committed for you, so check the field on the next screen. The keyboard "
+                             + "opens in Chinese mode; leave it so (do not tap its 中/英 key)"],
+                    "app": ["type": "string", "description": "for open: the app's name as on the Home Screen"],
+                    "flick": ["type": "boolean", "description": "for swipe: let go while still moving"],
+                    "keys": ["type": "string", "description": "for key: e.g. enter, esc, backspace, cmd+a"],
+                    "ms": ["type": "integer"]]]]]]]
+        let done: [String: Any] = [
+            "name": "done", "description": "Finish and report the result to the user.",
+            "parameters": ["type": "object", "required": ["result"], "properties": ["result": ["type": "string"]]]]
+        return [["type": "function", "function": phone], ["type": "function", "function": done]]
+    }
+
+    /// One chat completion with tools; the assistant message as JSON. A server error ends the run with its message
+    /// (CLAUDE.md: never retried in a loop or reported as something else).
+    static func fastChat(_ m: FastModel, messages: [[String: Any]], tools: [[String: Any]]) async throws -> [String: Any] {
+        var base = m.baseURL
+        while base.hasSuffix("/") { base.removeLast() }
+        guard let url = URL(string: base + "/chat/completions") else { throw FastError(message: "bad model URL: \(base)") }
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(m.apiKey)", forHTTPHeaderField: "Authorization")
+        let body: [String: Any] = ["model": m.model, "messages": messages, "tools": tools, "tool_choice": "auto",
+                                   "max_tokens": 4000, "reasoning_effort": "low"]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let text = String(data: data, encoding: .utf8).map { String($0.prefix(300)) } ?? ""
+            throw FastError(message: "the model server answered \(status): \(text)")
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]], let msg = choices.first?["message"] as? [String: Any] else {
+            throw FastError(message: "the model server sent no message")
+        }
+        return msg
+    }
+}

@@ -211,6 +211,8 @@ extension Gestures {
     var userInFront: () -> Bool = { false }
     /// Start the next model look once the screen is nearly settled. Off unless Settings turns it on.
     var speculate = false
+    /// Settings › Fast loop: the steps go to AgentLoop+Fast (one tool call a step, several actions in it) instead.
+    var fast: FastModel?
     let framePrep = FramePrep()
     var pendingLook: PendingLook?
     struct LookClock { var imageMs = 0.0, treeMs = 0.0, firstTokenMs = 0.0, firstDoMs = 0.0, streamEndMs = 0.0 }
@@ -635,6 +637,7 @@ extension Gestures {
         let guiding = Task { @MainActor in await self.guideAtStart() }
         defer { guiding.cancel() }
         do {
+            if let fast { try await runFast(fast); return finish() }
             if startsOnHome, !scripting, !steps.contains(where: { Actions.gestures.contains($0["action"]?.str ?? "") || $0["action"]?.str == "resumed" }),
                let app = AppNames.only(in: task) {
                 do { try await autoOpen(app) } catch let e where !(e is CancellationError) && !Task.isCancelled && !(e is BlindError) {

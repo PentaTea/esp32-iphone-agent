@@ -77,6 +77,8 @@ import UIKit
     /// since 2026-11-25 (the settle wait, 2 s a step, now overlaps the model call); a user who turned it off keeps
     /// it off.
     @Published var speculativeLook: Bool { didSet { defaults.set(speculativeLook, forKey: "speculativeLook") } }
+    /// The fast loop (AgentLoop+Fast) for runs on one's own endpoint; on by default.
+    @Published var fastLoop: Bool { didSet { defaults.set(fastLoop, forKey: "fastLoop") } }
     @Published var acceptedDisclaimer: Bool { didSet { defaults.set(acceptedDisclaimer, forKey: "acceptedDisclaimer") } }
 
     /// info: where build-time presets are read from (the app's Info.plist; tests pass none).
@@ -105,6 +107,7 @@ import UIKit
         runEndNotifications = defaults.object(forKey: Self.runEndNotificationsKey) as? Bool ?? true
         runEndSound = defaults.bool(forKey: Self.runEndSoundKey)
         speculativeLook = defaults.object(forKey: "speculativeLook") as? Bool ?? true
+        fastLoop = defaults.object(forKey: "fastLoop") as? Bool ?? true
         acceptedDisclaimer = defaults.bool(forKey: "acceptedDisclaimer")
         provider = defaults.string(forKey: "modelProvider").flatMap(ModelProvider.init(rawValue:))
             ?? ModelProvider.infer(baseURL: baseURL, model: model)

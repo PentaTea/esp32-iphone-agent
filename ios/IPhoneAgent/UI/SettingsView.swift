@@ -127,6 +127,9 @@ struct SettingsView: View {
                     Toggle(isOn: $settings.speculativeLook) {
                         SettingsLabel(title: "Look ahead", symbol: "hare", color: .orange)
                     }
+                    Toggle(isOn: $settings.fastLoop) {
+                        SettingsLabel(title: "Fast loop", symbol: "bolt.fill", color: .yellow)
+                    }
                     Button { Task { await app.learnMirrorSpots() } } label: {
                         HStack {
                             SettingsLabel(title: "Learn Screen Mirroring taps", symbol: "rectangle.on.rectangle", color: .blue)
