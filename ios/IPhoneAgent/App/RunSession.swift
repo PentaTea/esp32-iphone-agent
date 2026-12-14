@@ -254,6 +254,11 @@ extension AppModel {
                 }
             }
             phase("screen")
+            // the fast loop's screen reader is loaded before the app goes behind the task's app: in the background
+            // iOS hardly runs that load (ScreenElements.warmUp started it at launch; done by now unless just launched)
+            if settings.fastLoop && !settings.apiKey.isEmpty {
+                mark(await ScreenElements.ready() ? "screen reader ready" : "no screen reader")
+            }
             try Task.checkCancellation()
             usedInput = true
             step = .homeBar

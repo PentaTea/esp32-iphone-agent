@@ -25,6 +25,7 @@ struct IPhoneAgentApp: App {
         CrashReports.shared.start()
         Analytics.start()
         Pointer.warmUpTypeable()
+        if AppModel.shared.settings.fastLoop { ScreenElements.warmUp() }  // the fast loop's screen reader, in front
     }
 
     var body: some Scene {

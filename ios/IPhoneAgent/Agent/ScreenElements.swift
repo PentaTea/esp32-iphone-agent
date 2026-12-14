@@ -46,11 +46,17 @@ enum ScreenElements {
     static let longSide = 384
 
     /// Whether screens can be read this way: the detector is bundled (scripts/fetch-detector.sh), the iPhone runs
-    /// iOS 18 or later (two input sizes in one model), and it loaded. The first call after an install compiles it.
+    /// iOS 18 or later (two input sizes in one model), and it loaded. The first call ever compiles it (kept across
+    /// installs); the load itself wants the app in front (warmUp).
     static func ready() async -> Bool {
         guard #available(iOS 18.0, *) else { return false }
         return await ElementDetector.shared() != nil
     }
+
+    /// Start loading the detector now, while the app is in front: iOS hardly runs the load onto the Neural Engine
+    /// in the background. After an install (2026-12-14) it took 190 s, started by a run with the app behind Meituan,
+    /// and finished 7 s after the app came to the front; the model's own compile was kept from before.
+    static func warmUp() { Task { _ = await ready() } }
 
     /// The elements of a screenshot, top to bottom and left to right. `pointer`: where the last action left the mouse
     /// pointer, as a fraction of the screen, if known: the detector boxes its dot like a button, so that box is left out.
