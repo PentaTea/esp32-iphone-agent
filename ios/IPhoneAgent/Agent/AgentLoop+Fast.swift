@@ -196,7 +196,9 @@ extension AgentLoop {
     }
 
     /// Only the newest screen is sent: an older one (screenshot and element list) becomes a line of text
-    /// (fastphone's keep_images=1).
+    /// (fastphone's keep_images=1), and the model's earlier reasoning is left out; its calls and their results stay.
+    /// On a 22-step Meituan run (2026-12-14) the history had grown by ~100 tokens a step, reasoning sent back
+    /// included, to ~2,000 tokens: more than the screen itself.
     static func dropOld(_ messages: inout [[String: Any]]) {
         for i in messages.indices {
             switch messages[i]["role"] as? String {
@@ -205,6 +207,8 @@ extension AgentLoop {
                       parts.contains(where: { $0["type"] as? String == "image_url" }) else { continue }
                 let head = parts.prefix { $0["type"] as? String == "text" }.prefix(1)  // "Step N. Current screen:"
                 messages[i]["content"] = Array(head) + [["type": "text", "text": "(earlier screen)"]]
+            case "assistant":
+                messages[i]["reasoning"] = nil
             default:
                 break
             }
