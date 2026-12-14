@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the probe on this Mac and install it on the phone over the wireless pairing.
-#   DEVICE=<phone UDID> TEAM=<development team ID> ./build.sh [--entitlement]
+#   DEVICE=<phone UDID> TEAM=<development team ID> [LAUNCH=1] ./build.sh [--entitlement]
 # The bundle ID gets the team appended, since a free team needs one of its own. Output: build.log.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -15,4 +15,6 @@ xcodebuild -project CaptureProbe.xcodeproj -scheme CaptureProbe -configuration D
   ${extra[@]+"${extra[@]}"} build > build.log 2>&1 || { grep -E "error:|warning: .*provision" build.log | head -20; exit 1; }
 echo "built"
 xcrun devicectl device install app --device "$DEVICE" build/Build/Products/Debug-iphoneos/CaptureProbe.app 2>&1 | tail -3
-xcrun devicectl device process launch --device "$DEVICE" "$BUNDLE" 2>&1 | tail -2 || true
+# Opening it would take the phone from whoever is using it: only with LAUNCH=1.
+[ "${LAUNCH:-0}" = 1 ] && { xcrun devicectl device process launch --device "$DEVICE" "$BUNDLE" 2>&1 | tail -2 || true; }
+echo "installed $BUNDLE"
