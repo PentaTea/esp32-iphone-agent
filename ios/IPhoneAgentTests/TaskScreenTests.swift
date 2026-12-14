@@ -105,8 +105,8 @@ import XCTest
         XCTAssertEqual(ScreenCaptureFeed.screenRect(content: CGRect(x: 245.158, y: 0, width: 321.017, height: 456.333),
                                                     scale: 3, width: 2434, height: 1369),
                        CGRect(x: 736, y: 0, width: 962, height: 1369))
-        XCTAssertNil(ScreenCaptureFeed.screenRect(content: CGRect(x: 0, y: 0, width: 455.333, height: 455.333),
-                                                  scale: 3, width: 1366, height: 1366))  // the screen fills it
+        XCTAssertNil(ScreenCaptureFeed.screenRect(content: CGRect(x: 0, y: 0, width: 341.333, height: 341.333),
+                                                  scale: 3, width: 1024, height: 1024))  // the screen fills it
         XCTAssertNil(ScreenCaptureFeed.screenRect(content: .zero, scale: 3, width: 1366, height: 1366))
         XCTAssertNil(ScreenCaptureFeed.screenRect(content: CGRect(x: 10, y: 10, width: 100, height: 100),
                                                   scale: 0, width: 1366, height: 1366))

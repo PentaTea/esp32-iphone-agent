@@ -58,8 +58,10 @@ struct ScreenCaptureError: LocalizedError {
     /// The picture ScreenCaptureKit is asked for: a square this many pixels on a side, so the screen fits it whole
     /// whatever its shape. The picker's display size is no guide to the screen's: a 2026 foldable (iPhone19,4, iOS
     /// 27.2.1, 2026-12-14) gave 1280x720 for its 0.70 portrait inner screen, which then filled the middle 40% of
-    /// every frame. Each frame says where the screen is in it (`screenRect`), and only that part is kept.
-    static let captureSide = 1366
+    /// every frame. Each frame says where the screen is in it (`screenRect`), and only that part is kept. 1024: the
+    /// screen comes out about 720x1024. Every agent step uploads it, and on that foldable's link to the model (0.3 s
+    /// round trip) a 960x1366 picture (100-250 KB) took 1-4 s to send and answer while the model needed 0.2-0.3 s.
+    static let captureSide = 1024
 
     /// Where the screen is in a `width` x `height` picture, in its pixels (top-left origin), from the frame's
     /// ContentRect, which ScreenCaptureKit gives in points of the picture: pixels / DisplayResolution (iPhone19,4:
