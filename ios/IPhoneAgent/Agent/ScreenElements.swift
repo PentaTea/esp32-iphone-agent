@@ -76,17 +76,19 @@ enum ScreenElements {
 
     /// The detector's boxes and Vision's lines as one list. A box bigger than 15% of the screen is a whole card or
     /// panel whose parts are boxed too; each line goes to the smallest box holding its center, or stands alone; two
-    /// boxes on one spot (the detector boxes some things twice) become one.
+    /// boxes on one spot (the detector boxes some things twice) become one. The status area is left out (statusArea).
     static func merge(_ boxes: [CGRect], lines: [(text: String, box: [Int])], width w: Double, height h: Double,
                       pointer: CGPoint?) -> [ScreenElement] {
+        let status = statusSeen.area(statusArea(lines, width: w, height: h), width: w, height: h) ?? .null
         var places: [(box: CGRect, lines: [(y: Int, x: Int, text: String)])] = []
-        for r in boxes where r.width * r.height <= 0.15 * w * h {
+        for r in boxes where r.width * r.height <= 0.15 * w * h && !status.contains(CGPoint(x: r.midX, y: r.midY)) {
             if let p = pointer, abs(r.midX - p.x * w) < 0.02 * w, abs(r.midY - p.y * h) < 0.02 * w, r.width < 0.045 * w { continue }
             places.append((r, []))
         }
         let boxed = places.count
         for line in lines where line.box.count == 4 {
             let b = line.box, c = CGPoint(x: Double(b[0] + b[2]) / 2, y: Double(b[1] + b[3]) / 2)
+            if status.contains(c) { continue }
             let item = (y: b[1], x: b[0], text: line.text)
             if let i = places.indices.prefix(boxed).filter({ places[$0].box.contains(c) })
                 .min(by: { places[$0].box.width * places[$0].box.height < places[$1].box.width * places[$1].box.height }) {
@@ -109,6 +111,41 @@ enum ScreenElements {
             let text = p.lines.sorted { ($0.y, $0.x) < ($1.y, $1.x) }.map(\.text).joined(separator: " ")
                 .trimmingCharacters(in: .whitespaces)
             return ScreenElement(id: i + 1, text: String(text.prefix(14)), box: p.box)
+        }
+    }
+
+    /// Where the phone shows its clock, Wi-Fi, battery, the screen recording's dot and Live Activities, none of them
+    /// ever part of a task, found by the clock: a time alone on a line in the top tenth of the screen. With the clock on
+    /// the left (a status bar across the top) it is that whole row; with it on the right it runs from the clock to the
+    /// right edge: on the foldable iPhone (iOS 27) the status sits in a capsule at the top right, beside the app's own
+    /// buttons. Why: on 2026-12-14 the model tapped FastPhone's Live Activity there, taking it for Meituan's cart, and
+    /// FastPhone came to the front; the dot beside it is the recording the agent sees the screen by.
+    static func statusArea(_ lines: [(text: String, box: [Int])], width w: Double, height h: Double) -> CGRect? {
+        for line in lines where line.box.count == 4 && Double(line.box[3]) < 0.1 * h && Double(line.box[3] - line.box[1]) < 0.05 * h {
+            let text = line.text
+            // the time and at most an icon or two read as text ("川断日23:25"), not an app's "3:00 PM 会议"
+            guard let time = text.range(of: #"(?<![0-9])[0-9]{1,2}[:：][0-9]{2}(?![0-9])"#, options: .regularExpression),
+                  text.count - text[time].count <= 4 else { continue }
+            let b = line.box.map(Double.init)
+            // where the time starts in the line, by its share of the characters (a line can hold an icon read as text)
+            let start = b[0] + (b[2] - b[0]) * Double(text.distance(from: text.startIndex, to: time.lowerBound)) / Double(max(text.count, 1))
+            let left = start + (b[2] - start) / 2 < w / 2 ? 0 : start
+            return CGRect(x: left, y: 0, width: w - left, height: b[3])
+        }
+        return nil
+    }
+
+    /// The status area last found on a screen this size: it stays put, and the clock is not read on every screen
+    /// (in four runs on 2026-12-14, on 13 screens of 51 it was missed or read as "2323").
+    static let statusSeen = StatusSeen()
+    final class StatusSeen: @unchecked Sendable {
+        private let lock = NSLock()
+        private var areas: [String: CGRect] = [:]
+        func area(_ found: CGRect?, width: Double, height: Double) -> CGRect? {
+            lock.lock(); defer { lock.unlock() }
+            let size = "\(Int(width))x\(Int(height))"
+            if let found { areas[size] = found }
+            return areas[size]
         }
     }
 
