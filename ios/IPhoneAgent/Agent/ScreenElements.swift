@@ -49,8 +49,7 @@ enum ScreenElements {
     static let longSide = 768
 
     /// Whether screens can be read this way: the detector is bundled (scripts/fetch-detector.sh), the iPhone runs
-    /// iOS 18 or later (two input sizes in one model), and it loaded. The first call ever compiles it (kept across
-    /// installs); the load itself wants the app in front (warmUp).
+    /// iOS 18 or later (two input sizes in one model), and it loaded. The load wants the app in front (warmUp).
     static func ready() async -> Bool {
         guard #available(iOS 18.0, *) else { return false }
         return await ElementDetector.shared() != nil
@@ -58,7 +57,7 @@ enum ScreenElements {
 
     /// Start loading the detector now, while the app is in front: iOS hardly runs the load onto the Neural Engine
     /// in the background. After an install (2026-12-14) it took 190 s, started by a run with the app behind Meituan,
-    /// and finished 7 s after the app came to the front; the model's own compile was kept from before.
+    /// and finished 7 s after the app came to the front.
     static func warmUp() { Task { _ = await ready() } }
 
     /// The elements of a screenshot, top to bottom and left to right. `pointer`: where the last action left the mouse
@@ -208,28 +207,15 @@ actor ElementDetector {
     private static let loading = Task<ElementDetector?, Never> { await load() }
     static func shared() async -> ElementDetector? { await loading.value }
 
-    /// The bundled package compiled once into Application Support (named by its weights' size, so a new model is
-    /// compiled again), loaded for the Neural Engine, and run once on a blank picture: the first prediction after a
-    /// load builds the Neural Engine's program and takes far longer than the rest.
+    /// The model Xcode compiled into the app, loaded for the Neural Engine, and run once on a blank picture: the
+    /// first prediction after a load builds the Neural Engine's program and takes far longer than the rest.
     private static func load() async -> ElementDetector? {
-        let fm = FileManager.default
-        guard let pkg = Bundle.main.url(forResource: "OmniParserDetector", withExtension: "mlpackage", subdirectory: "Models") else {
+        guard let compiled = Bundle.main.url(forResource: "OmniParserDetector", withExtension: "mlmodelc") else {
             DebugLog.write("elements: no detector in the app (run ios/scripts/fetch-detector.sh before building)")
             return nil
         }
         do {
             let t0 = now()
-            let weights = pkg.appendingPathComponent("Data/com.apple.CoreML/weights/weight.bin")
-            let size = (try? fm.attributesOfItem(atPath: weights.path)[.size] as? Int) ?? 0
-            let dir = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            let compiled = dir.appendingPathComponent("OmniParserDetector-\(size).mlmodelc")
-            var compiledNow = false
-            if !fm.fileExists(atPath: compiled.path) {
-                let made = try await MLModel.compileModel(at: pkg)
-                try? fm.removeItem(at: compiled)
-                try fm.moveItem(at: made, to: compiled)
-                compiledNow = true
-            }
             let config = MLModelConfiguration()
             config.computeUnits = .cpuAndNeuralEngine
             config.functionName = "detect_\(side)"
@@ -239,9 +225,8 @@ actor ElementDetector {
             let blank = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
             if let blank { _ = await detector.boxes(blank) }
-            DebugLog.write(String(format: "elements: detector %@ in %.1f s, first run %.1f s (%@ in, %@ out)",
-                                  compiledNow ? "compiled and loaded" : "loaded", t1 - t0, now() - t1,
-                                  detector.input, detector.output))
+            DebugLog.write(String(format: "elements: detector loaded in %.1f s, first run %.1f s (%@ in, %@ out)",
+                                  t1 - t0, now() - t1, detector.input, detector.output))
             return detector
         } catch {
             DebugLog.write("elements: the detector did not load: \(error.localizedDescription)")

@@ -3,7 +3,7 @@
 # OmniParser v2's icon_detect_v3 (YOLOv9-E, MIT), as the Core ML package with 8-bit weights that
 # 1of2/omniparser-v2-coreml-w8 on Hugging Face converted from it (MIT; its provenance.json names the original
 # checkpoint's SHA-256, 11c6cbb7...6e3fb00c). 57 MB, so it is not in the repository: it goes to ios/Models (ignored),
-# pinned to one revision and checked by SHA-256. The app copies that folder as is and compiles the model on the phone.
+# pinned to one revision and checked by SHA-256. Xcode compiles it into the app (project.yml).
 # Run before xcodegen; a second run only checks what is there.
 set -euo pipefail
 cd "$(dirname "$0")/.."

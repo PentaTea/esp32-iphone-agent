@@ -30,10 +30,13 @@ targets:
       - path: ../prompts  # the model prompts, bundled as a folder
         type: folder
         buildPhase: resources
-      # The fast loop's screen-element detector (scripts/fetch-detector.sh puts it here; not in git). Copied as a
-      # folder so Xcode leaves the .mlpackage alone; ScreenElements compiles it on the phone once.
-      - path: Models
-        type: folder
+      # The fast loop's screen-element detector (scripts/fetch-detector.sh puts it here; not in git), compiled
+      # by Xcode into the app as OmniParserDetector.mlmodelc (coremlc: ~1 s), and its license.
+      - path: Models/OmniParserDetector.mlpackage
+        type: file
+        buildPhase: sources
+        optional: true
+      - path: Models/LICENSE-OmniParser
         buildPhase: resources
         optional: true
     dependencies:
@@ -107,6 +110,9 @@ targets:
         LOCALIZATION_PREFERS_STRING_CATALOGS: YES
         # Hotspot entitlement needs an Apple ID in Xcode; opt in via Local.xcconfig.
         CODE_SIGN_ENTITLEMENTS: $(IA_ENTITLEMENTS)
+        # The detector is a multifunction model (iOS 18+, ElementDetector checks), loaded by name: no model class.
+        COREML_DEPLOYMENT_TARGET: "18.0"
+        COREML_CODEGEN_LANGUAGE: None
   AgentActivity:
     type: app-extension
     platform: iOS
