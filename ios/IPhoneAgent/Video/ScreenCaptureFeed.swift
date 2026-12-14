@@ -273,6 +273,20 @@ struct ScreenCaptureError: LocalizedError {
 
     #endif
 
+    /// Settings › Screen geometry check (GeometryCheckView): save whole pictures to `folder`, each time their shape
+    /// changes and when asked (`saveGeometry`); nil stops.
+    func recordGeometry(_ folder: URL?) {
+        #if canImport(ScreenCaptureKit)
+        output?.recordGeometry(folder)
+        #endif
+    }
+
+    func saveGeometry(_ label: String) {
+        #if canImport(ScreenCaptureKit)
+        output?.saveLatest(label)
+        #endif
+    }
+
     func invalidateFrame() {
         frame = nil; size = .zero; updated = 0; capturedAt = 0
     }
@@ -321,6 +335,11 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     /// The screen's part of each picture (ScreenCaptureFeed.screenPart); cut out when the rest is black bars.
     var screenPart = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var cutting: Bool?
+    // Screen geometry check: whole pictures and what ScreenCaptureKit attached to them (queue only).
+    private var geometryFolder: URL?
+    private var geometrySignature = ""
+    private var geometrySaved = 0
+    private var latest: (pixels: CVImageBuffer, note: String)?
     private var wasUnavailable = false
     private var enabled = true
     private lazy var throttle = FrameThrottle<(CVImageBuffer, Double)>(queue: queue, interval: 0.25) { [weak self] value in
@@ -329,7 +348,13 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     init(publish: @escaping @Sendable (Image) -> Void, unavailable: @escaping @Sendable () -> Void) {
         self.publish = publish; self.unavailable = unavailable
     }
-    func disable() { queue.sync { enabled = false; throttle.reset() } }
+    func disable() { queue.sync { enabled = false; throttle.reset(); latest = nil } }
+    func recordGeometry(_ folder: URL?) {
+        queue.async { [self] in geometryFolder = folder; geometrySignature = ""; geometrySaved = 0; if folder == nil { latest = nil } }
+    }
+    func saveLatest(_ label: String) {
+        queue.async { [self] in if let latest { saveGeometry(latest.pixels, note: latest.note, label: label) } }
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard enabled, type == .screen, sample.isValid else { return }
@@ -347,6 +372,15 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         guard let raw = info[.displayTime] as? NSNumber, let pixels = CMSampleBufferGetImageBuffer(sample) else { return }
         // SDK declares displayTime as mach absolute time. Convert using CoreMedia's host clock,
         // then map into the wall clock used by HID actions. A missing/invalid clock never looks fresh.
+        if geometryFolder != nil {
+            let shown = info.filter { !$0.key.rawValue.contains("DisplayTime") && !$0.key.rawValue.contains("DirtyRects") && !$0.key.rawValue.contains("Status") }
+                .map { "\($0.key.rawValue.replacingOccurrences(of: "SCStreamUpdateFrame", with: ""))=\(String(describing: $0.value).split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " "))" }
+                .sorted().joined(separator: " ")
+            let note = "\(CVPixelBufferGetWidth(pixels))x\(CVPixelBufferGetHeight(pixels)) \(shown)"
+            latest = (pixels, note)
+            let signature = note + " " + Self.litBox(pixels)
+            if signature != geometrySignature { geometrySignature = signature; saveGeometry(pixels, note: note, label: "changed") }
+        }
         let displayed = CMClockMakeHostTimeFromSystemUnits(raw.uint64Value).seconds
         guard displayed.isFinite, displayed > 0, displayed <= host + 0.05 else { return }
         throttle.submit((pixels, wall + min(0, displayed - host)))
@@ -380,14 +414,6 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
 
     /// Every sampled pixel outside `part` (fractions, top-left origin) is black: 30 spots in each bar.
     static func barsBlack(_ pixels: CVPixelBuffer, outside part: CGRect) -> Bool {
-        CVPixelBufferLockBaseAddress(pixels, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
-        let planar = CVPixelBufferIsPlanar(pixels)  // YCbCr: plane 0 is luma, black near 16; else BGRA
-        guard let base = planar ? CVPixelBufferGetBaseAddressOfPlane(pixels, 0) : CVPixelBufferGetBaseAddress(pixels) else { return false }
-        let w = planar ? CVPixelBufferGetWidthOfPlane(pixels, 0) : CVPixelBufferGetWidth(pixels)
-        let h = planar ? CVPixelBufferGetHeightOfPlane(pixels, 0) : CVPixelBufferGetHeight(pixels)
-        let row = planar ? CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) : CVPixelBufferGetBytesPerRow(pixels)
-        let bytes = base.assumingMemoryBound(to: UInt8.self)
         let across = [0.1, 0.3, 0.5, 0.7, 0.9], into = [0.25, 0.5, 0.75]
         var spots: [(Double, Double)] = []
         if part.minX > 0.01 {
@@ -396,16 +422,59 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         if part.minY > 0.01 {
             for a in across { for b in into { spots += [(a, part.minY * b), (a, part.maxY + (1 - part.maxY) * b)] } }
         }
-        for (fx, fy) in spots {
-            let x = min(w - 1, Int(fx * Double(w))), y = min(h - 1, Int(fy * Double(h)))
-            if planar {
-                if bytes[y * row + x] > 24 { return false }
-            } else {
-                let o = y * row + x * 4
-                if bytes[o] > 12 || bytes[o + 1] > 12 || bytes[o + 2] > 12 { return false }
+        return !spots.isEmpty && (reading(pixels) { lit in !spots.contains { lit($0.0, $0.1) } } ?? false)
+    }
+
+    /// Where anything not black is, on a 100 x 100 grid of spots: "lit x 0.30-0.70 y 0.00-1.00".
+    static func litBox(_ pixels: CVPixelBuffer) -> String {
+        let n = 100
+        return reading(pixels) { lit -> String in
+            var (x0, x1, y0, y1) = (n, -1, n, -1)
+            for j in 0..<n {
+                for i in 0..<n where lit((Double(i) + 0.5) / Double(n), (Double(j) + 0.5) / Double(n)) {
+                    x0 = min(x0, i); x1 = max(x1, i); y0 = min(y0, j); y1 = max(y1, j)
+                }
             }
+            guard x1 >= 0 else { return "all black" }
+            return String(format: "lit x %.2f-%.2f y %.2f-%.2f", Double(x0) / Double(n), Double(x1 + 1) / Double(n),
+                          Double(y0) / Double(n), Double(y1 + 1) / Double(n))
+        } ?? "unreadable"
+    }
+
+    /// `body` gets a test for "the pixel at these fractions (top-left origin) is not black" while the picture can be read.
+    private static func reading<T>(_ pixels: CVPixelBuffer, _ body: ((Double, Double) -> Bool) -> T) -> T? {
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        let planar = CVPixelBufferIsPlanar(pixels)  // YCbCr: plane 0 is luma, black near 16; else BGRA
+        guard let base = planar ? CVPixelBufferGetBaseAddressOfPlane(pixels, 0) : CVPixelBufferGetBaseAddress(pixels) else { return nil }
+        let w = planar ? CVPixelBufferGetWidthOfPlane(pixels, 0) : CVPixelBufferGetWidth(pixels)
+        let h = planar ? CVPixelBufferGetHeightOfPlane(pixels, 0) : CVPixelBufferGetHeight(pixels)
+        let row = planar ? CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) : CVPixelBufferGetBytesPerRow(pixels)
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        return body { fx, fy in
+            let x = min(w - 1, max(0, Int(fx * Double(w)))), y = min(h - 1, max(0, Int(fy * Double(h))))
+            if planar { return bytes[y * row + x] > 24 }
+            let o = y * row + x * 4
+            return bytes[o] > 12 || bytes[o + 1] > 12 || bytes[o + 2] > 12
         }
-        return !spots.isEmpty
+    }
+
+    /// One whole picture for the geometry check, at most 1200 pixels on its long side, and a log line about it.
+    private func saveGeometry(_ pixels: CVImageBuffer, note: String, label: String) {
+        guard let folder = geometryFolder, geometrySaved < 200 else { return }
+        geometrySaved += 1
+        let name = String(format: "%03d-%@.jpg", geometrySaved, label)
+        autoreleasepool {
+            let image = CIImage(cvPixelBuffer: pixels)
+            let scale = min(1, 1200 / max(image.extent.width, image.extent.height))
+            let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            guard let cg = context.createCGImage(small, from: small.extent),
+                  let dest = CGImageDestinationCreateWithURL(folder.appendingPathComponent(name) as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+            else { return }
+            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+            CGImageDestinationFinalize(dest)
+        }
+        DebugLog.write("geometry: \(name) \(Self.litBox(pixels)) | \(note)")
     }
 }
 

@@ -10,6 +10,7 @@ struct SettingsView: View {
     @AppStorage(AgentLoop.askComposedKey) private var askComposed = false
     @AppStorage(Pointer.gentleHomeKey) private var gentleHome = true
     @AppStorage("blurScreens") private var blurScreens = true
+    @State private var geometryCheck = false
 
     var body: some View {
         let captureAvailable = CaptureBackend.onDeviceAvailable
@@ -129,6 +130,12 @@ struct SettingsView: View {
                     }
                     Toggle(isOn: $settings.fastLoop) {
                         SettingsLabel(title: "Fast loop", symbol: "bolt.fill", color: .yellow)
+                    }
+                    if #available(iOS 27.0, *), app.onDeviceCapture {
+                        Button { geometryCheck = true } label: {
+                            SettingsLabel(title: "Screen geometry check", symbol: "viewfinder", color: .teal)
+                        }
+                        .tint(.primary)
                     }
                     Button { Task { await app.learnMirrorSpots() } } label: {
                         HStack {
@@ -536,6 +543,9 @@ struct BoardSettingsView: View {
                 }
             }
             .sheet(isPresented: $lanSheet) { LanSheet(app: app) }
+            .fullScreenCover(isPresented: $geometryCheck) {
+                if #available(iOS 27.0, *) { GeometryCheckView(app: app) }
+            }
             FirmwareSection(app: app, updater: app.firmware, board: board)
             if board.pairedID != nil {
                 HeaderSection {
