@@ -4,7 +4,7 @@
 # The bundle ID gets the team appended, since a free team needs one of its own. Output: build.log.
 set -euo pipefail
 cd "$(dirname "$0")"
-: "${DEVICE:?set DEVICE to the phone's UDID (xcrun devicectl list devices)}"
+: "${DEVICE:?set DEVICE to the UDID of the phone (xcrun devicectl list devices)}"
 : "${TEAM:?set TEAM to the development team ID}"
 BUNDLE="${BUNDLE:-dev.fastphone.captureprobe.$TEAM}"
 extra=()

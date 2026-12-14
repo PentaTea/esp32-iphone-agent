@@ -7,6 +7,9 @@ struct FastModel {
     let baseURL: String, apiKey: String, model: String
 }
 
+/// A JSON object as JSONSerialization reads and writes it.
+typealias FastJSON = [String: Any]
+
 /// Fast loop (Settings › Fast loop): one model call per step with native tool calls; the model sees the task and
 /// the current screen only, and may put several actions in one call. Ported from fastphone.py, which ran the same
 /// loop on a Mac against the board's AirPlay picture and reached the fastest task times there. Here the screen is
@@ -37,12 +40,12 @@ extension AgentLoop {
             try screen.checkAvailability()
             // 1. look: the frame the last action's settle left (afterAction), or the current one at the start
             let t0 = now()
-            guard let jpeg = screen.frame, let (w, h) = Self.pixelSize(jpeg) else { throw BlindError() }
+            guard let jpeg = screen.frame, case let (w, h)? = Self.pixelSize(jpeg) else { throw BlindError() }
             if toolsFor.map({ $0 != (w, h) }) ?? true { tools = Self.fastTools(w, h); toolsFor = (w, h) }
             Self.dropOldImages(&messages)
-            messages.append(["role": "user", "content": [
-                ["type": "text", "text": "Step \(step). Current screen:"],
-                ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + jpeg.base64EncodedString()]]]])
+            let parts: [FastJSON] = [["type": "text", "text": "Step \(step). Current screen:"],
+                              ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + jpeg.base64EncodedString()]]]
+            messages.append(["role": "user", "content": parts])
             let shot = now() - t0
             // 2. decide
             let t1 = now()
@@ -154,13 +157,28 @@ extension AgentLoop {
     static func dropOldImages(_ messages: inout [[String: Any]]) {
         for i in messages.indices where messages[i]["role"] as? String == "user" {
             guard let parts = messages[i]["content"] as? [[String: Any]], parts.contains(where: { $0["type"] as? String == "image_url" }) else { continue }
-            messages[i]["content"] = parts.map { $0["type"] as? String == "image_url" ? ["type": "text", "text": "(earlier screenshot)"] : $0 }
+            let shown: FastJSON = ["type": "text", "text": "(earlier screenshot)"]
+            messages[i]["content"] = parts.map { $0["type"] as? String == "image_url" ? shown : $0 }
         }
     }
 
-    static func fastTools(_ w: Int, _ h: Int) -> [[String: Any]] {
-        let point: [String: Any] = ["type": "number"]
-        let phone: [String: Any] = [
+    static func fastTools(_ w: Int, _ h: Int) -> [FastJSON] {
+        let point: FastJSON = ["type": "number"]
+        let string = { (d: String) -> FastJSON in ["type": "string", "description": d] }
+        let kinds = ["tap", "longpress", "swipe", "type", "key", "home", "open", "switcher", "wait"]
+        let fields: FastJSON = [
+            "type": ["type": "string", "enum": kinds] as FastJSON,
+            "x": point, "y": point, "x2": point, "y2": point,
+            "text": string("for type: the text itself, Chinese as characters (西瓜, not xigua): it is entered as pinyin and "
+                           + "committed for you, so check the field on the next screen. The keyboard opens in Chinese mode; "
+                           + "leave it so (do not tap its 中/英 key)"),
+            "app": string("for open: the app's name as on the Home Screen"),
+            "flick": ["type": "boolean", "description": "for swipe: let go while still moving"] as FastJSON,
+            "keys": string("for key: e.g. enter, esc, backspace, cmd+a"),
+            "ms": ["type": "integer"] as FastJSON]
+        let action: FastJSON = ["type": "object", "required": ["type"], "properties": fields]
+        let actions: FastJSON = ["type": "array", "items": action]
+        let phone: FastJSON = [
             "name": "phone",
             "description": "Run these actions on the iPhone in order; you see the screen again once it has stopped changing. "
                 + "You act through a mouse pointer and a hardware keyboard plugged into the phone, not a finger: tap is a click, "
@@ -170,20 +188,11 @@ extension AgentLoop {
                 + "returns to the same page. To start an app over, close it: switcher opens the App Switcher, then swipe the "
                 + "app's card up with flick. Put several actions in one call when you are confident what each will do. "
                 + "Coordinates: x and y are pixels in the screenshot (\(w)x\(h), origin top-left).",
-            "parameters": ["type": "object", "required": ["actions"], "properties": ["actions": [
-                "type": "array", "items": ["type": "object", "required": ["type"], "properties": [
-                    "type": ["type": "string", "enum": ["tap", "longpress", "swipe", "type", "key", "home", "open", "switcher", "wait"]],
-                    "x": point, "y": point, "x2": point, "y2": point,
-                    "text": ["type": "string", "description": "for type: the text itself, Chinese as characters (西瓜, not xigua): "
-                             + "it is entered as pinyin and committed for you, so check the field on the next screen. The keyboard "
-                             + "opens in Chinese mode; leave it so (do not tap its 中/英 key)"],
-                    "app": ["type": "string", "description": "for open: the app's name as on the Home Screen"],
-                    "flick": ["type": "boolean", "description": "for swipe: let go while still moving"],
-                    "keys": ["type": "string", "description": "for key: e.g. enter, esc, backspace, cmd+a"],
-                    "ms": ["type": "integer"]]]]]]]
-        let done: [String: Any] = [
+            "parameters": ["type": "object", "required": ["actions"], "properties": ["actions": actions] as FastJSON] as FastJSON]
+        let result: FastJSON = ["result": ["type": "string"]]
+        let done: FastJSON = [
             "name": "done", "description": "Finish and report the result to the user.",
-            "parameters": ["type": "object", "required": ["result"], "properties": ["result": ["type": "string"]]]]
+            "parameters": ["type": "object", "required": ["result"], "properties": result] as FastJSON]
         return [["type": "function", "function": phone], ["type": "function", "function": done]]
     }
 
