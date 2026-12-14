@@ -178,6 +178,9 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .fullScreenCover(isPresented: $geometryCheck) {
+                if #available(iOS 27.0, *) { GeometryCheckView(app: app) }
+            }
         }
     }
 
@@ -543,9 +546,6 @@ struct BoardSettingsView: View {
                 }
             }
             .sheet(isPresented: $lanSheet) { LanSheet(app: app) }
-            .fullScreenCover(isPresented: $geometryCheck) {
-                if #available(iOS 27.0, *) { GeometryCheckView(app: app) }
-            }
             FirmwareSection(app: app, updater: app.firmware, board: board)
             if board.pairedID != nil {
                 HeaderSection {
