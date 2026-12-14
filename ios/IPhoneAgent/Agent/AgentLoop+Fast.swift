@@ -21,6 +21,7 @@ extension AgentLoop {
     Work like a capable person who wants this done fast:
     - When you are confident what will happen, put several actions in one phone call.
     - Report only what you can see on screen. Call done with the result when finished.
+    - If a step lands somewhere you did not mean to go, go back inside the app with its back button (usually the arrow at the top left). Going Home does not undo it: the app reopens on the same page.
     """
 
     struct FastError: LocalizedError {
@@ -211,24 +212,23 @@ extension AgentLoop {
         return (w, h)
     }
 
-    /// Only the newest screen is sent: an older one (screenshot and element list) becomes a line of text
-    /// (fastphone's keep_images=1), and the model's earlier reasoning is left out; its calls and their results stay.
-    /// On a 22-step Meituan run (2026-12-14) the history had grown by ~100 tokens a step, reasoning sent back
-    /// included, to ~2,000 tokens: more than the screen itself.
+    /// Only the newest screenshot is sent. The screen before it keeps its element list, so the model knows where
+    /// its last action went and which element "on 20" was; older screens become a line of text (fastphone's
+    /// keep_images=1). The model's earlier reasoning is left out; its calls and their results stay. Why the list: on
+    /// a Duo run (2026-12-14) a tap on the wrong Meituan icon opened 情感陪伴, and the model, with only "(earlier
+    /// screen)" behind it, went Home, which reopens the same page. That step replayed 5 times each: with this list
+    /// and the back rule (fastSystem) it tapped the app's back arrow 3 times and meant to go back the other 2; with
+    /// the rule alone it went Home 5 times, with the list alone back once. The list costs ~550 tokens a step; on a
+    /// 22-step Meituan run the history had grown, reasoning sent back included, to ~2,000 tokens.
     static func dropOld(_ messages: inout [[String: Any]]) {
-        for i in messages.indices {
-            switch messages[i]["role"] as? String {
-            case "user":
-                guard let parts = messages[i]["content"] as? [[String: Any]],
-                      parts.contains(where: { $0["type"] as? String == "image_url" }) else { continue }
-                let head = parts.prefix { $0["type"] as? String == "text" }.prefix(1)  // "Step N. Current screen:"
-                messages[i]["content"] = Array(head) + [["type": "text", "text": "(earlier screen)"]]
-            case "assistant":
-                messages[i]["reasoning"] = nil
-            default:
-                break
-            }
+        let screens = messages.indices.filter { messages[$0]["role"] as? String == "user" && messages[$0]["content"] is [[String: Any]] }
+        for i in screens {
+            let parts = messages[i]["content"] as? [[String: Any]] ?? []
+            let list = parts.dropFirst().filter { $0["type"] as? String == "text" }  // after "Step N. Current screen:"
+            let rest = i == screens.last && !list.isEmpty ? Array(list) : [["type": "text", "text": "(earlier screen)"]]
+            messages[i]["content"] = Array(parts.prefix(1)) + rest
         }
+        for i in messages.indices where messages[i]["role"] as? String == "assistant" { messages[i]["reasoning"] = nil }
     }
 
     /// The tools, x, y in a `w` x `h` screenshot. `numbered`: each screen comes with its numbered elements, and a tap
