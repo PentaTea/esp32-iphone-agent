@@ -51,12 +51,13 @@ extension AgentLoop {
             guard let jpeg = screen.frame, case let (w, h)? = Self.pixelSize(jpeg) else { throw BlindError() }
             var elements: [ScreenElement] = [], space = (w, h)  // the pixels the model's x, y are in
             var parts: [FastJSON] = [["type": "text", "text": "Step \(step). Current screen:"]]
-            var bytes = jpeg.count
+            var bytes = jpeg.count, screenFile: Data?
             var read = numbered ? await ahead.take(jpeg) : nil
             let early = read != nil
             if numbered, read == nil, let image = ScreenElements.image(jpeg) { read = await ScreenElements.read(image, pointer: pointer) }
             if let read, let small = ScreenElements.small(jpeg) {
                 elements = read.elements; space = (small.width, small.height); bytes = small.jpeg.count
+                screenFile = read.json(frame: (w, h), sent: space, early: early)
                 let list = ScreenElements.listing(elements, frame: CGSize(width: w, height: h),
                                                   sent: CGSize(width: small.width, height: small.height))
                 parts += [["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + small.jpeg.base64EncodedString()]],
@@ -74,9 +75,13 @@ extension AgentLoop {
             let shot = now() - t0
             // 2. decide
             let t1 = now()
-            let (msg, server) = try await Self.fastChat(m, messages: messages, tools: tools, image: bytes)
+            let (msg, server, wire) = try await Self.fastChat(m, messages: messages, tools: tools, image: bytes)
             let think = (msg["reasoning"] as? String) ?? (msg["content"] as? String) ?? ""
             let model = now() - t1
+            // the step as it can be replayed offline: the whole frame, how it was read, what went to the model and back
+            var files: [(name: String, data: Data)] = [("request.json", wire.sent), ("response.json", wire.got)]
+            if let screenFile { files.insert(("screen.json", screenFile), at: 0) }
+            trace?.write(jpeg, kind: "fast", ["step": .int(step), "server": .str(server)], files: files)
             messages.append(msg.filter { !($0.value is NSNull) })
             // 3. act
             let t2 = now()
@@ -274,13 +279,14 @@ extension AgentLoop {
         return [["type": "function", "function": phone], ["type": "function", "function": done]]
     }
 
-    /// One chat completion with tools: the assistant message as JSON, and what the server says it spent ("in 2100
-    /// tok, out 120 tok (80 thinking), server 0.62 s (queue 0.01)"). Sent over the run's pool, whose connection to the
+    /// One chat completion with tools: the assistant message as JSON, what the server says it spent ("in 2100
+    /// tok, out 120 tok (80 thinking), server 0.62 s (queue 0.01)"), and the request's body and the answer as they
+    /// went (for the trace). Sent over the run's pool, whose connection to the
     /// model's host the run's start opened (LLMClient.warm, NetPool); the network side is logged as "net: fast …"
     /// (upload, new or reused connection, first byte). A server error ends the run with its message (CLAUDE.md:
     /// never retried in a loop or reported as something else).
     static func fastChat(_ m: FastModel, messages: [[String: Any]], tools: [[String: Any]],
-                         image: Int) async throws -> ([String: Any], String) {
+                         image: Int) async throws -> ([String: Any], String, (sent: Data, got: Data)) {
         var base = m.baseURL
         while base.hasSuffix("/") { base.removeLast() }
         guard let url = URL(string: base + "/chat/completions") else { throw FastError(message: "bad model URL: \(base)") }
@@ -304,7 +310,7 @@ extension AgentLoop {
               let choices = json["choices"] as? [[String: Any]], let msg = choices.first?["message"] as? [String: Any] else {
             throw FastError(message: "the model server sent no message")
         }
-        return (msg, serverSpend(json))
+        return (msg, serverSpend(json), (req.httpBody ?? Data(), data))
     }
 
     /// Tokens from `usage` and, from Cerebras, its own seconds (`time_info`): what the server spent of a call.

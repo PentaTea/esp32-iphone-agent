@@ -65,7 +65,9 @@ import Foundation
         return f.string(from: date)
     }
 
-    func write(_ frame: Data? = nil, kind: String, _ record: JObject) {
+    /// `files`: more files beside the row, each named after it ("004.request.json" for "request.json"), listed in
+    /// the row's "files".
+    func write(_ frame: Data? = nil, kind: String, _ record: JObject, files: [(name: String, data: Data)] = []) {
         guard let dir else { return }
         n += 1
         var line = JObject([("n", .int(n)), ("t", .num(now())), ("kind", .str(kind))]).merging(record)
@@ -73,6 +75,11 @@ import Foundation
             let name = String(format: "%03d.jpg", n)
             line["frame"] = .str(name)
             try? frame.write(to: dir.appendingPathComponent(name))
+        }
+        if !files.isEmpty {
+            let names = files.map { String(format: "%03d.", n) + $0.name }
+            for (name, file) in zip(names, files) { try? file.data.write(to: dir.appendingPathComponent(name)) }
+            line["files"] = .arr(names.map { JValue.str($0) })
         }
         append(PyJSON.dumps(line, ascii: false) + "\n", to: dir.appendingPathComponent("steps.jsonl"))
     }

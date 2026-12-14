@@ -6,7 +6,7 @@ import ImageIO
 /// One thing on a screenshot the fast loop can name by number: what Microsoft OmniParser's detector boxes (buttons,
 /// icons, fields, chips, pictures; never blank space), with the text Apple Vision reads inside, or a line of text no
 /// box holds.
-struct ScreenElement {
+struct ScreenElement: Sendable {
     let id: Int
     let text: String  // what is written in it, at most 14 characters; empty for an icon or a picture
     let box: CGRect   // screenshot pixels, origin top-left
@@ -18,6 +18,29 @@ struct ScreenElement {
 /// one row above the 草莓 chip it named and one on a product's title instead of its "+". Offline, on three of that
 /// run's screens, it picked the right element 23 times of 24 given this list and a screenshot cut to 240-360 px
 /// wide (the list carries the text, the picture only what icons look like), so a step sends 15-30 KB, not ~100 KB.
+/// A screen as ScreenElements.read made it: its elements, and what they were made from (the detector's boxes,
+/// Vision's lines, the pointer left out), which the run's trace keeps so a step can be replayed offline.
+struct ScreenRead: Sendable {
+    let elements: [ScreenElement]
+    let note: String
+    let boxes: [CGRect]
+    let lines: [(text: String, box: [Int])]
+    let pointer: CGPoint?
+
+    /// As JSON for the trace (`frame`: the screenshot's size in pixels; `sent`: the size the model got it at).
+    func json(frame: (Int, Int), sent: (Int, Int), early: Bool) -> Data? {
+        let r = { (v: CGFloat) in (Double(v) * 10).rounded() / 10 }
+        let rect = { (b: CGRect) -> [Double] in [r(b.minX), r(b.minY), r(b.maxX), r(b.maxY)] }
+        let object: [String: Any] = [
+            "frame": [frame.0, frame.1], "sent": [sent.0, sent.1], "read_while_settling": early, "note": note,
+            "pointer": pointer.map { [Double($0.x), Double($0.y)] as Any } ?? NSNull(),
+            "boxes": boxes.map(rect),
+            "lines": lines.map { ["text": $0.text, "box": $0.box] as [String: Any] },
+            "elements": elements.map { ["id": $0.id, "text": $0.text, "box": rect($0.box)] as [String: Any] }]
+        return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+}
+
 enum ScreenElements {
     /// The long side of the screenshot sent with the list (270x384 portrait).
     static let longSide = 384
@@ -31,7 +54,7 @@ enum ScreenElements {
 
     /// The elements of a screenshot, top to bottom and left to right. `pointer`: where the last action left the mouse
     /// pointer, as a fraction of the screen, if known: the detector boxes its dot like a button, so that box is left out.
-    static func read(_ image: CGImage, pointer: CGPoint?) async -> (elements: [ScreenElement], note: String)? {
+    static func read(_ image: CGImage, pointer: CGPoint?) async -> ScreenRead? {
         guard #available(iOS 18.0, *), let detector = await ElementDetector.shared() else { return nil }
         let t0 = now()
         async let found = detector.boxes(image)
@@ -40,7 +63,7 @@ enum ScreenElements {
         let elements = merge(boxes.rects, lines: lines, width: Double(image.width), height: Double(image.height), pointer: pointer)
         let note = String(format: "%d elements from %d boxes and %d text lines in %.0f ms (detector %.0f ms)",
                           elements.count, boxes.rects.count, lines.count, (now() - t0) * 1000, boxes.seconds * 1000)
-        return (elements, note)
+        return ScreenRead(elements: elements, note: note, boxes: boxes.rects, lines: lines, pointer: pointer)
     }
 
     /// The detector's boxes and Vision's lines as one list. A box bigger than 15% of the screen is a whole card or
@@ -113,7 +136,7 @@ enum ScreenElements {
 /// its read (the detector and Vision, run together) is usually done: the read overlaps the settle wait's quiet 0.5 s
 /// (VideoFeed.settled) instead of following it. Only a read of the very frame the step looks at is used.
 @MainActor final class ReadAhead {
-    typealias Read = (elements: [ScreenElement], note: String)
+    typealias Read = ScreenRead
     private var reading: (frame: Data, task: Task<Read?, Never>)?
     private var follower: Task<Void, Never>?
 
