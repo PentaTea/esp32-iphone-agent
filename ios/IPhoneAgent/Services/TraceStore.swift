@@ -78,7 +78,7 @@ import Foundation
         }
         if !files.isEmpty {
             let names = files.map { String(format: "%03d.", n) + $0.name }
-            for (name, file) in zip(names, files) { try? file.data.write(to: dir.appendingPathComponent(name)) }
+            for (name, file) in Swift.zip(names, files) { try? file.data.write(to: dir.appendingPathComponent(name)) }
             line["files"] = .arr(names.map { JValue.str($0) })
         }
         append(PyJSON.dumps(line, ascii: false) + "\n", to: dir.appendingPathComponent("steps.jsonl"))
