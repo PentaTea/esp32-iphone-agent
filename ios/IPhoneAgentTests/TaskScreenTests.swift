@@ -107,6 +107,21 @@ import XCTest
                        CGSize(width: 960, height: 444))
     }
 
+    func testScreenPartFindsThePortraitScreenInAWideDisplay() throws {
+        guard #available(iOS 27.0, *) else { throw XCTSkip("Requires iOS 27") }
+        // iPhone19,4 (2026-12-14): a 1280x720 display for a 0.70 portrait screen, shown upright between black bars
+        let part = ScreenCaptureFeed.screenPart(content: CGSize(width: 1280, height: 720), screen: CGSize(width: 504, height: 720))
+        XCTAssertEqual(part.width, 0.394, accuracy: 0.001)
+        XCTAssertEqual(part.midX, 0.5, accuracy: 0.001)
+        XCTAssertEqual(part.height, 1)
+        XCTAssertEqual(ScreenCaptureFeed.captureSize(for: CGSize(width: 1280, height: 720), part: part), CGSize(width: 2438, height: 1371))
+        XCTAssertEqual(ScreenCaptureFeed.screenPart(content: CGSize(width: 390, height: 844), screen: CGSize(width: 390, height: 844)),
+                       CGRect(x: 0, y: 0, width: 1, height: 1))
+        let tall = ScreenCaptureFeed.screenPart(content: CGSize(width: 390, height: 844), screen: CGSize(width: 844, height: 390))
+        XCTAssertEqual(tall.width, 1)
+        XCTAssertEqual(tall.midY, 0.5, accuracy: 0.001)
+    }
+
     func testWaitingForFrameReportsStoppedCapture() async throws {
         guard #available(iOS 27.0, *) else { throw XCTSkip("Requires iOS 27") }
         let capture = ScreenCaptureFeed()

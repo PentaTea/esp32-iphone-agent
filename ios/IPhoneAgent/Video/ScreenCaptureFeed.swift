@@ -55,9 +55,25 @@ struct ScreenCaptureError: LocalizedError {
         #endif
     }
 
-    /// Preserve the selected content aspect ratio while limiting capture bandwidth.
-    static func captureSize(for content: CGSize) -> CGSize {
-        CGSize(width: 960, height: (960 * content.height / content.width).rounded())
+    /// Preserve the selected content aspect ratio while limiting capture bandwidth: the screen's own part of the
+    /// picture (`screenPart`) is 960 pixels wide.
+    static func captureSize(for content: CGSize, part: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) -> CGSize {
+        let width = min((960 / max(part.width, 0.1)).rounded(), 4096)
+        return CGSize(width: width, height: (width * content.height / content.width).rounded())
+    }
+
+    /// Where the screen sits in the captured picture, as fractions of it (top-left origin): all of it when the
+    /// picker's content has the screen's shape, else the middle part the screen fills when fitted into it. A 2026
+    /// foldable (iPhone19,4, iOS 27.2.1, 2026-12-14) gave a 1280x720 display for its 0.70 portrait screen, and every
+    /// frame held the screen upright in the middle 40% between black bars: taps then landed off by up to a third of
+    /// the screen's width, and the model saw the screen at 40% of the frame's width.
+    static func screenPart(content: CGSize, screen: CGSize) -> CGRect {
+        let all = CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard content.width > 0, content.height > 0, screen.width > 0, screen.height > 0 else { return all }
+        let c = content.width / content.height, s = screen.width / screen.height
+        if abs(c / s - 1) < 0.02 { return all }
+        if s < c { let w = s / c; return CGRect(x: (1 - w) / 2, y: 0, width: w, height: 1) }  // bars left and right
+        let h = c / s; return CGRect(x: 0, y: (1 - h) / 2, width: 1, height: h)  // bars above and below
     }
 
     init(controlLink: @escaping () -> Bool = { true }) {
@@ -177,7 +193,13 @@ struct ScreenCaptureError: LocalizedError {
             await failed(ScreenCaptureError(message: String(localized: "No screen image arrived. Stop sharing and try again.")))
             return
         }
-        let dimensions = Self.captureSize(for: content)
+        let screen = DeviceScreen.size
+        let part = Self.screenPart(content: content, screen: screen)
+        let dimensions = Self.captureSize(for: content, part: part)
+        receiver.screenPart = part  // before the stream starts: no frame is converted yet
+        DebugLog.write(String(format: "capture: display %.0fx%.0f, screen %.0fx%.0f pt: picture %.0fx%.0f, screen part x %.3f-%.3f y %.3f-%.3f",
+                              content.width, content.height, screen.width, screen.height, dimensions.width, dimensions.height,
+                              part.minX, part.maxX, part.minY, part.maxY))
         let config = SCStreamConfiguration()
         config.width = Int(dimensions.width)
         config.height = Int(dimensions.height)
@@ -296,6 +318,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     private let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     private let publish: @Sendable (Image) -> Void
     private let unavailable: @Sendable () -> Void
+    /// The screen's part of each picture (ScreenCaptureFeed.screenPart); cut out when the rest is black bars.
+    var screenPart = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var cutting: Bool?
     private var wasUnavailable = false
     private var enabled = true
     private lazy var throttle = FrameThrottle<(CVImageBuffer, Double)>(queue: queue, interval: 0.25) { [weak self] value in
@@ -329,7 +354,20 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
 
     private func convert(_ pixels: CVImageBuffer, capturedAt: Double) {
         autoreleasepool {
-            let image = CIImage(cvPixelBuffer: pixels)
+            var image = CIImage(cvPixelBuffer: pixels)
+            if screenPart.width < 1 || screenPart.height < 1 {
+                // Only bars are cut: a picture whose outside part shows anything keeps all of it (the screen turned).
+                let bars = Self.barsBlack(pixels, outside: screenPart)
+                if bars != cutting {
+                    cutting = bars
+                    DebugLog.write("capture: \(bars ? "cutting the screen out of black bars" : "the part outside the screen is not black: whole picture kept")")
+                }
+                if bars {
+                    let e = image.extent, p = screenPart
+                    image = image.cropped(to: CGRect(x: e.minX + p.minX * e.width, y: e.minY + (1 - p.maxY) * e.height,
+                                                     width: p.width * e.width, height: p.height * e.height).integral)
+                }
+            }
             guard let cg = context.createCGImage(image, from: image.extent) else { return }
             let bytes = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else { return }
@@ -338,6 +376,36 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
             publish(Image(jpeg: bytes as Data, size: CGSize(width: cg.width, height: cg.height),
                           capturedAt: capturedAt))
         }
+    }
+
+    /// Every sampled pixel outside `part` (fractions, top-left origin) is black: 30 spots in each bar.
+    static func barsBlack(_ pixels: CVPixelBuffer, outside part: CGRect) -> Bool {
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        let planar = CVPixelBufferIsPlanar(pixels)  // YCbCr: plane 0 is luma, black near 16; else BGRA
+        guard let base = planar ? CVPixelBufferGetBaseAddressOfPlane(pixels, 0) : CVPixelBufferGetBaseAddress(pixels) else { return false }
+        let w = planar ? CVPixelBufferGetWidthOfPlane(pixels, 0) : CVPixelBufferGetWidth(pixels)
+        let h = planar ? CVPixelBufferGetHeightOfPlane(pixels, 0) : CVPixelBufferGetHeight(pixels)
+        let row = planar ? CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) : CVPixelBufferGetBytesPerRow(pixels)
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        let across = [0.1, 0.3, 0.5, 0.7, 0.9], into = [0.25, 0.5, 0.75]
+        var spots: [(Double, Double)] = []
+        if part.minX > 0.01 {
+            for a in across { for b in into { spots += [(part.minX * b, a), (part.maxX + (1 - part.maxX) * b, a)] } }
+        }
+        if part.minY > 0.01 {
+            for a in across { for b in into { spots += [(a, part.minY * b), (a, part.maxY + (1 - part.maxY) * b)] } }
+        }
+        for (fx, fy) in spots {
+            let x = min(w - 1, Int(fx * Double(w))), y = min(h - 1, Int(fy * Double(h)))
+            if planar {
+                if bytes[y * row + x] > 24 { return false }
+            } else {
+                let o = y * row + x * 4
+                if bytes[o] > 12 || bytes[o + 1] > 12 || bytes[o + 2] > 12 { return false }
+            }
+        }
+        return !spots.isEmpty
     }
 }
 
