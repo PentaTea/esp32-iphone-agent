@@ -49,7 +49,7 @@ extension AgentLoop {
             let shot = now() - t0
             // 2. decide
             let t1 = now()
-            let msg = try await Self.fastChat(m, messages: messages, tools: tools)
+            let (msg, server) = try await Self.fastChat(m, messages: messages, tools: tools, image: jpeg.count)
             let think = (msg["reasoning"] as? String) ?? (msg["content"] as? String) ?? ""
             let model = now() - t1
             messages.append(msg.filter { !($0.value is NSNull) })
@@ -90,8 +90,8 @@ extension AgentLoop {
             if acted > 0 { await screen.afterAction(since: sent, ignoring: [], busy: []) }
             let act = sent - t2, settle = now() - sent
             totals.shot += shot; totals.model += model; totals.act += act; totals.settle += settle
-            DebugLog.write(String(format: "fast step %d at %.1f s: shot %.2f s, model %.2f s, act %.2f s, settle %.2f s, %d actions",
-                                  step, now() - began, shot, model, act, settle, acted))
+            DebugLog.write(String(format: "fast step %d at %.1f s: shot %.2f s, model %.2f s (%@), act %.2f s, settle %.2f s, %d actions",
+                                  step, now() - began, shot, model, server, act, settle, acted))
         }
         record(nil, ["action": .str("fail"), "reason": .str(Self.stepLimitReason)])
     }
@@ -187,7 +187,8 @@ extension AgentLoop {
                 + "Home Screen, open opens an app by name through Spotlight. Home leaves an app as it was: opening it again "
                 + "returns to the same page. To start an app over, close it: switcher opens the App Switcher, then swipe the "
                 + "app's card up with flick. Put several actions in one call when you are confident what each will do. "
-                + "Coordinates: x and y are pixels in the screenshot (\(w)x\(h), origin top-left).",
+                + "The small gray dot on the screen is the mouse pointer: it stays where your last action left it, so it shows "
+                + "where a tap landed. Coordinates: x and y are pixels in the screenshot (\(w)x\(h), origin top-left).",
             "parameters": ["type": "object", "required": ["actions"], "properties": ["actions": actions] as FastJSON] as FastJSON]
         let result: FastJSON = ["result": ["type": "string"]]
         let done: FastJSON = [
@@ -196,9 +197,13 @@ extension AgentLoop {
         return [["type": "function", "function": phone], ["type": "function", "function": done]]
     }
 
-    /// One chat completion with tools; the assistant message as JSON. A server error ends the run with its message
-    /// (CLAUDE.md: never retried in a loop or reported as something else).
-    static func fastChat(_ m: FastModel, messages: [[String: Any]], tools: [[String: Any]]) async throws -> [String: Any] {
+    /// One chat completion with tools: the assistant message as JSON, and what the server says it spent ("in 2100
+    /// tok, out 120 tok (80 thinking), server 0.62 s (queue 0.01)"). Sent over the run's pool, whose connection to the
+    /// model's host the run's start opened (LLMClient.warm, NetPool); the network side is logged as "net: fast …"
+    /// (upload, new or reused connection, first byte). A server error ends the run with its message (CLAUDE.md:
+    /// never retried in a loop or reported as something else).
+    static func fastChat(_ m: FastModel, messages: [[String: Any]], tools: [[String: Any]],
+                         image: Int) async throws -> ([String: Any], String) {
         var base = m.baseURL
         while base.hasSuffix("/") { base.removeLast() }
         guard let url = URL(string: base + "/chat/completions") else { throw FastError(message: "bad model URL: \(base)") }
@@ -209,7 +214,10 @@ extension AgentLoop {
         let body: [String: Any] = ["model": m.model, "messages": messages, "tools": tools, "tool_choice": "auto",
                                    "max_tokens": 4000, "reasoning_effort": "low"]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let limits = LLMClient.timeouts(baseURL: url, freeLine: false)
+        let session = NetPool.session(request: limits.request, resource: limits.resource)
+        let label = String(format: "fast %@ (image %.0f KB)", m.model, Double(image) / 1024)
+        let (data, response) = try await session.data(for: req, delegate: NetTimings(label: label))
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             let text = String(data: data, encoding: .utf8).map { String($0.prefix(300)) } ?? ""
@@ -219,6 +227,20 @@ extension AgentLoop {
               let choices = json["choices"] as? [[String: Any]], let msg = choices.first?["message"] as? [String: Any] else {
             throw FastError(message: "the model server sent no message")
         }
-        return msg
+        return (msg, serverSpend(json))
+    }
+
+    /// Tokens from `usage` and, from Cerebras, its own seconds (`time_info`): what the server spent of a call.
+    static func serverSpend(_ json: [String: Any]) -> String {
+        let usage = json["usage"] as? [String: Any] ?? [:]
+        let int = { (v: Any?) in (v as? NSNumber)?.intValue }
+        let thinking = int((usage["completion_tokens_details"] as? [String: Any])?["reasoning_tokens"])
+        var parts: [String] = []
+        if let i = int(usage["prompt_tokens"]) { parts.append("in \(i) tok") }
+        if let o = int(usage["completion_tokens"]) { parts.append("out \(o) tok" + (thinking.map { " (\($0) thinking)" } ?? "")) }
+        if let t = json["time_info"] as? [String: Any], let total = (t["total_time"] as? NSNumber)?.doubleValue {
+            parts.append(String(format: "server %.2f s (queue %.2f)", total, (t["queue_time"] as? NSNumber)?.doubleValue ?? 0))
+        }
+        return parts.isEmpty ? "no usage" : parts.joined(separator: ", ")
     }
 }

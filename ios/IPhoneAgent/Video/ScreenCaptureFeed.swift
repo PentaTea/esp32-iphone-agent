@@ -339,6 +339,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     /// A frame on its way to JPEG: its pixels, where the screen is in them (nil: all of them), how to turn that part
     /// upright (ScreenCaptureFeed.upright), and when it was shown.
     struct Frame { let pixels: CVImageBuffer; let screen: CGRect?; let turn: CGImagePropertyOrientation; let capturedAt: Double }
+    static let quality = 0.5  // JPEG quality of the published picture (convert)
     static let contentRectKey = SCStreamFrameInfo(rawValue: "SCStreamUpdateFrameContentRect")
     static let resolutionKey = SCStreamFrameInfo(rawValue: "SCStreamUpdateFrameDisplayResolution")
     let queue = DispatchQueue(label: "screen.capture", qos: .userInitiated)
@@ -421,7 +422,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
             guard let cg = context.createCGImage(image, from: image.extent) else { return }
             let bytes = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
+            // Every step uploads this picture to the model, and the phone's link to it can be slow: at 0.75 a busy
+            // 960x1366 screen was ~300 KB (iPhone19,4, 2026-12-14), at least twice what reading and pointing need.
+            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: Self.quality] as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { return }
             publish(Image(jpeg: bytes as Data, size: CGSize(width: cg.width, height: cg.height),
                           capturedAt: frame.capturedAt))
