@@ -16,6 +16,9 @@ import UIKit
     static let longPress = 1.0             // s held for a long press (iOS opens the menu at ~0.5 s)
     static let hold = 0.35                  // s to rest before lifting, so iOS adds no momentum
     static let tapGap = 0.15                // s to stay still after a click, so iOS sees a finished tap
+    /// s after a key on the on-screen keyboard (the fast loop's type): a letter took ~0.4 s, 0.15 of it this wait
+    /// (2026-12-14), while the next key's `abs` already holds the pointer still 60 ms before its press.
+    static let keyGap = 0.05
     static let nudge = 12                   // mouse units the pointer is wiggled by to find it on screen
     static let aimTolerance = 0.008         // screen fraction; a bigger miss is corrected before pressing
     static let maxMiss = 0.06               // bigger misses are still corrected, but not learned from
@@ -828,7 +831,11 @@ import UIKit
     /// Where the last tap went (fractions): the text field a type goes into, for its quick read back.
     var lastTapAt: CGPoint?
 
-    func tap(_ x: Double, _ y: Double, aim: Bool = false) async throws {
+    func tap(_ x: Double, _ y: Double, aim: Bool = false) async throws { try await tap(x, y, aim: aim, gap: Self.tapGap) }
+
+    func tapKey(_ x: Double, _ y: Double) async throws { try await tap(x, y, aim: false, gap: Self.keyGap) }
+
+    private func tap(_ x: Double, _ y: Double, aim: Bool, gap: Double) async throws {
         lastTapAt = CGPoint(x: x, y: y)
         if !absolute, recalibration.tap() { try await recalibrate() }
         let from = pos  // where the tracked pointer was, for a tap that set off something else (another app in front)
@@ -836,7 +843,7 @@ import UIKit
         log(String(format: "tap (%.3f, %.3f): pointer from %@ to %@", x, y, from.map { "\($0.0) \($0.1)" } ?? "unknown",
                    pos.map { "\($0.0) \($0.1)" } ?? "unknown"))
         try await device.send("click")
-        try await Task.sleep(nanoseconds: UInt64(Self.tapGap * 1e9))
+        try await Task.sleep(nanoseconds: UInt64(gap * 1e9))
     }
 
     func clickAgain() async throws {

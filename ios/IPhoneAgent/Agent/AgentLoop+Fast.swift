@@ -203,7 +203,7 @@ extension AgentLoop {
                 }
                 for c in letters {
                     let p = keys[c]!
-                    try await phone.tap(Double(p.x) / Double(frame.0), Double(p.y) / Double(frame.1), aim: false)
+                    try await phone.tapKey(Double(p.x) / Double(frame.0), Double(p.y) / Double(frame.1))
                     at = CGPoint(x: Double(p.x) / Double(frame.0), y: Double(p.y) / Double(frame.1))
                 }
                 step["typed"] = .str(letters)

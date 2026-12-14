@@ -4,6 +4,8 @@ import Foundation
 @MainActor protocol Gestures: AnyObject {
     var device: HIDDevice { get }
     func tap(_ x: Double, _ y: Double, aim: Bool) async throws
+    /// A key on the on-screen keyboard: a tap with a shorter wait after it (Pointer.keyGap).
+    func tapKey(_ x: Double, _ y: Double) async throws
     /// One more click where the pointer is, for a second tap at the same spot: no move, no aim.
     func clickAgain() async throws
     /// Press at (x, y), hold about a second, lift: a long press.
@@ -36,6 +38,7 @@ import Foundation
 extension Pointer: Gestures {}
 
 extension Gestures {
+    func tapKey(_ x: Double, _ y: Double) async throws { try await tap(x, y, aim: false) }  // fakes: a plain tap
     func landing(_ x: Double, _ y: Double) async -> CGPoint? { nil }  // fakes and boards that can't see the pointer
     func pointerSeen(near p: CGPoint) async -> Bool? { nil }
     func homeKey() async throws { try await goHome(again: false) }  // fakes
