@@ -24,7 +24,12 @@ extension AgentLoop {
     - When you are confident what will happen, put several actions in one phone call.
     - Report only what you can see on screen. Call done with the result when finished.
     - If a step lands somewhere you did not mean to go, go back inside the app with its back button (usually the arrow at the top left). Going Home does not undo it: the app reopens on the same page.
+    - Each phone call says in expect what the screen should show right after it. On the next screen, first compare with it. If it did not happen, deal with that first: close what covers it, go back, wait, or try another way. Do not repeat what did not work.
+    - If the screen shows the task finished, call done now.
     """
+
+    /// Sent with a screen that reads like one before the last actions (`stuck`).
+    static let stuckNote = "The screen looks the same as before your last actions: they did not work. Try another way."
 
     struct FastError: LocalizedError {
         let message: String
@@ -46,6 +51,13 @@ extension AgentLoop {
                        : numbered ? "fast: each screen goes as its numbered elements and a \(ScreenElements.longSide) px screenshot"
                                   : "fast: no element detector, so each screen goes as the full screenshot")
         var pointer: CGPoint?  // where the last action left the mouse pointer, as a fraction of the screen
+        // What the model said its last actions would show (the phone call's expect), restated with the next screen, and
+        // what each earlier screen said (screenWords), to tell when actions change nothing (stuck). Why (2026-12-15,
+        // 47 recorded steps replayed): an action counted as "ok" once sent, and on Meituan the model went on for 8 more
+        // steps after "加入购物车成功" was on screen. Told what it expected and to stop when the screen shows the task
+        // finished, it called done on 3 of the 4 finished screens (the recorded runs: 2) and on none of the 34
+        // unfinished ones. The stuck test marked 5 of the 13 failed steps and none of the 32 that worked.
+        var expected = "", seen: [Set<String>] = [], movedLast = false
         let ahead = ReadAhead()  // reads the frames that come while an action's result settles
         defer { ahead.stop() }
         for step in 1...max(stepLimit, 1) {
@@ -57,7 +69,7 @@ extension AgentLoop {
             let t0 = now()
             guard let jpeg = screen.frame, case let (w, h)? = Self.pixelSize(jpeg) else { throw BlindError() }
             var elements: [ScreenElement] = [], space = (w, h)  // the pixels the model's x, y are in
-            var parts: [FastJSON] = [["type": "text", "text": "Step \(step). Current screen:"]]
+            var parts: [FastJSON] = []
             var bytes = jpeg.count, screenFile: Data?
             var picture: (jpeg: Data, width: Int, height: Int)?  // the screen as Locate takes it
             var read = numbered ? await ahead.take(jpeg) : nil
@@ -78,6 +90,13 @@ extension AgentLoop {
                 parts.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + jpeg.base64EncodedString()]])
                 if located { picture = Locate.picture(jpeg, frame: (w, h)) }
             }
+            // first the step's line: what the last actions were to show and, if the screen reads as before them, that
+            // they did nothing (dropOld keeps this first part of every screen)
+            let words = Self.screenWords(elements)
+            let stuck = movedLast && Self.stuck(words, recent: seen.suffix(3))
+            if stuck { DebugLog.write("fast step \(step): the screen reads as before the last actions, so the model is told they did not work") }
+            seen.append(words)
+            parts.insert(["type": "text", "text": Self.stepLine(step, expected: expected, stuck: stuck)], at: 0)
             let key = "\(space.0)x\(space.1) \(!elements.isEmpty) \(located)"
             if key != toolsFor { tools = Self.fastTools(space.0, space.1, numbered: !elements.isEmpty, located: located); toolsFor = key }
             Self.dropOld(&messages)
@@ -98,6 +117,7 @@ extension AgentLoop {
             var acted = 0
             let calls = msg["tool_calls"] as? [[String: Any]] ?? []
             if calls.isEmpty { messages.append(["role": "user", "content": "Use a tool: phone or done."]) }
+            expected = ""
             // every target of this step's taps, looked up at once on the screen the model saw
             if located, picture == nil { throw FastError(message: "could not make the screenshot Manina's Locate looks at") }
             let finder = located ? picture.map { Locate.Finder(picture: $0, key: m.locateKey) } : nil
@@ -117,6 +137,7 @@ extension AgentLoop {
                 case "phone":
                     var outs: [String] = []
                     let actions = args["actions"] as? [[String: Any]] ?? []
+                    expected = (args["expect"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     var ended = now()  // when the last action went out
                     for (i, a) in actions.enumerated() {
                         let type = a["type"] as? String ?? "?"
@@ -132,7 +153,8 @@ extension AgentLoop {
                         ended = now()
                         acted += 1
                         if let at { pointer = at }
-                        outs.append("\(type): \(ok ? "ok" : "FAILED")" + (out.isEmpty ? "" : " (\(out))"))
+                        // "sent", not "ok": whether it worked is for the next screen to show (expect)
+                        outs.append("\(type): \(ok ? "sent" : "FAILED")" + (out.isEmpty ? "" : " (\(out))"))
                         if !ok { break }
                         // after typing the model looks first: at what went in and, on a Chinese keyboard, its candidates;
                         // after an open at the new screen (the numbers in the rest of the call were the old screen's)
@@ -159,6 +181,7 @@ extension AgentLoop {
                 if numbered { ahead.follow(screen, pointer: pointer) }
                 await screen.afterAction(since: sent, ignoring: [], busy: [])
             }
+            movedLast = acted > 0
             let act = sent - t2, settle = now() - sent
             // when the screen last changed (the capture sends frames only then): the rest of `settle` was waiting
             let changed = acted > 0 && screen.capturedAt > sent ? String(format: ", last change at %.2f s", screen.capturedAt - sent) : ""
@@ -294,6 +317,33 @@ extension AgentLoop {
         return (w, h)
     }
 
+    /// The first line of a step's screen: its number, what the last phone call expected to see (its expect), and the
+    /// stuck note when the screen reads as before the last actions.
+    static func stepLine(_ step: Int, expected: String, stuck: Bool) -> String {
+        "Step \(step)." + (expected.isEmpty ? "" : " You expected: \(expected)") + (stuck ? "\n" + stuckNote : "")
+            + (expected.isEmpty && !stuck ? " " : "\n") + "Current screen:"
+    }
+
+    /// What a screen says, to tell whether actions changed it: its elements' texts without spaces or case, leaving out
+    /// what is on many screens or changes by itself (single keyboard letters, bare numbers, the clock) and icons.
+    static func screenWords(_ elements: [ScreenElement]) -> Set<String> {
+        Set(elements.compactMap { e -> String? in
+            let t = String(e.text.lowercased().filter { !$0.isWhitespace })
+            if t.isEmpty || t.count == 1 && t.unicodeScalars.allSatisfy({ ("a"..."z").contains($0) }) { return nil }
+            if t.allSatisfy({ $0.isNumber || $0 == "%" }) { return nil }
+            if t.range(of: #"^\d{1,2}:\d{2}"#, options: .regularExpression) != nil { return nil }
+            return t
+        })
+    }
+
+    /// Whether a screen (its `screenWords`) reads like one of `recent` (the screens before the last few actions): at
+    /// least 80% of the texts on either shared. On the 47 recorded steps this marked 5 failed steps (a tap or typing
+    /// that did nothing, the same field tapped again and again) and none that worked.
+    static func stuck(_ words: Set<String>, recent: ArraySlice<Set<String>>) -> Bool {
+        guard !words.isEmpty else { return false }
+        return recent.contains { r in Double(words.intersection(r).count) / Double(words.union(r).count) >= 0.8 }
+    }
+
     /// Only the newest screenshot is sent. The screen before it keeps its element list, so the model knows where
     /// its last action went and which element "on 20" was; older screens become a line of text (fastphone's
     /// keep_images=1). The model's earlier reasoning is left out; its calls and their results stay. Why the list: on
@@ -370,7 +420,10 @@ extension AgentLoop {
         let phone: FastJSON = [
             "name": "phone",
             "description": located ? named : numbered ? brief : full,
-            "parameters": ["type": "object", "required": ["actions"], "properties": ["actions": actions] as FastJSON] as FastJSON]
+            "parameters": ["type": "object", "required": ["actions", "expect"],
+                           "properties": ["actions": actions,
+                                          "expect": string("What the screen should show right after these actions, in a few words")]
+                           as FastJSON] as FastJSON]
         let result: FastJSON = ["result": ["type": "string"]]
         let done: FastJSON = [
             "name": "done", "description": "Finish and report the result to the user.",
