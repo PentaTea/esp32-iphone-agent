@@ -26,10 +26,15 @@ extension AgentLoop {
     - If a step lands somewhere you did not mean to go, go back inside the app with its back button (usually the arrow at the top left). Going Home does not undo it: the app reopens on the same page.
     - Each phone call says in expect what the screen should show right after it. On the next screen, first compare with it. If it did not happen, deal with that first: close what covers it, go back, wait, or try another way. Do not repeat what did not work.
     - If the screen shows the task finished, call done now.
+    - Adding, sending, paying, posting: do it once. If you cannot see whether it worked, check where the result shows (a count or badge, the cart, the chat) before doing it again.
     """
 
-    /// Sent with a screen that reads like one before the last actions (`stuck`).
-    static let stuckNote = "The screen looks the same as before your last actions: they did not work. Try another way."
+    /// Sent with a screen that reads like one before the last actions (`stuck`). A fact, not "they did not work": a
+    /// tap's whole result can be a badge or a count, which the texts do not show (Meituan's red "1" on a + was read
+    /// as no text at all), and told "they did not work. Try another way." on such an add (a badge drawn, no toast)
+    /// the model tapped the same + again in 2 of 3 tries, adding a second one; with this note and the rule to do an
+    /// add once, in none, and called done on the badge in 2.
+    static let stuckNote = "The screen reads the same as before your last actions. Look closely where you acted: a count or badge may have changed. If they were to add, send, pay or post something, check whether it happened before doing it again; otherwise try another way."
 
     struct FastError: LocalizedError {
         let message: String
@@ -338,7 +343,9 @@ extension AgentLoop {
 
     /// Whether a screen (its `screenWords`) reads like one of `recent` (the screens before the last few actions): at
     /// least 80% of the texts on either shared. On the 47 recorded steps this marked 5 failed steps (a tap or typing
-    /// that did nothing, the same field tapped again and again) and none that worked.
+    /// that did nothing, the same field tapped again and again) and none that worked. It cannot see a badge or a
+    /// count change, so what it sends is worded as what the texts show (stuckNote). Pixels do not settle it either:
+    /// Vision.changed reads a lone round badge as the pointer, and the pointer, masked, sits on the tapped +.
     static func stuck(_ words: Set<String>, recent: ArraySlice<Set<String>>) -> Bool {
         guard !words.isEmpty else { return false }
         return recent.contains { r in Double(words.intersection(r).count) / Double(words.union(r).count) >= 0.8 }

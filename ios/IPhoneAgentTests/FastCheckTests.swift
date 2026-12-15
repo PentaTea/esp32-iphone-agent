@@ -16,6 +16,8 @@ import XCTest
             XCTAssertNotNil((parameters["properties"] as? [String: Any])?["expect"])
         }
         XCTAssertTrue(AgentLoop.fastSystem.contains("call done now"))
+        XCTAssertTrue(AgentLoop.fastSystem.contains("do it once"), "an add or a send is checked, not repeated")
+        XCTAssertFalse(AgentLoop.stuckNote.contains("did not work"), "a badge can be the whole result: the note states what the texts show")
     }
 
     func testTheStepLineCarriesTheExpectationAndTheStuckNote() {
