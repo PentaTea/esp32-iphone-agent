@@ -7,6 +7,97 @@ import ImageIO
 struct FastModel {
     let baseURL: String, apiKey: String, model: String
     var locateKey = ""
+    /// Settings › Model's token parameter and extra body JSON, which each saved endpoint keeps, so picking another
+    /// endpoint there changes the brain model for the next run with no rebuild. Sent as recorded but for the model's
+    /// name, a fast-loop request is refused by OpenAI's gpt-6.1-terra twice over (2026-12-16): it wants
+    /// max_completion_tokens, and reasoning_effort "none" with function tools. With token parameter
+    /// max_completion_tokens and extra body {"reasoning_effort": "none", "service_tier": "fast"} it answered, a
+    /// second turn too. A null in the extra body leaves a field out.
+    var tokenParam = "max_tokens"
+    var extra: [String: Any] = [:]
+    /// The extra body's "fast_loop" object is the run's, not the server's:
+    /// {"fast_loop": {"label": "terra", "film": false}}. label: a name for the variant, written in the trace. film:
+    /// keep every picture the screen showed (FastFilm; on). No switch for the wait after an action: in the four
+    /// recorded runs 44 of 47 waits ended at StepWaits.movingCap (0.8 s), not on the 0.5 s of quiet, so a shorter
+    /// quiet would change nothing; the trace's frame times (FrameTimes) let a new wait be judged offline first.
+    var label = "", film = true
+
+    init(baseURL: String, apiKey: String, model: String, locateKey: String = "", tokenParam: String = "auto",
+         extraBody: String = "{}") {
+        self.baseURL = baseURL; self.apiKey = apiKey; self.model = model; self.locateKey = locateKey
+        if tokenParam == "max_completion_tokens" { self.tokenParam = tokenParam }
+        var extra = (extraBody.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+        if let loop = extra.removeValue(forKey: "fast_loop") as? [String: Any] {
+            label = loop["label"] as? String ?? ""
+            film = loop["film"] as? Bool ?? true
+        }
+        self.extra = extra
+    }
+
+    /// The body of one chat call: the loop's own fields, then the endpoint's.
+    func body(messages: [[String: Any]], tools: [[String: Any]]) -> [String: Any] {
+        var body: [String: Any] = ["model": model, "messages": messages, "tools": tools, "tool_choice": "auto",
+                                   tokenParam: 1024, "reasoning_effort": "low"]
+        for (k, v) in extra { body[k] = v is NSNull ? nil : v }
+        return body
+    }
+
+    /// The run's setup as the trace keeps it (never the key): which variant a run was is read here, not remembered.
+    func setup(numbered: Bool, located: Bool) -> JObject {
+        let sent = extra.keys.sorted().map { k in "\(k)=\(extra[k] is NSNull ? "(left out)" : "\(extra[k]!)")" }.joined(separator: " ")
+        return ["label": .str(label), "model": .str(model), "host": .str(URL(string: baseURL)?.host ?? ""),
+                "token_param": .str(tokenParam), "extra": .str(sent),
+                "taps": .str(located ? "located" : numbered ? "numbered" : "x,y"), "long_side": .int(ScreenElements.longSide),
+                "film": .bool(film)]
+    }
+}
+
+/// Every picture the screen shows during a fast run, for the trace. A step's own picture is the screen once it has
+/// settled, so what came and went in between was in no file: a toast that flashed while the screen settled, a
+/// pop-up or a late load that arrived after the model had been sent the screen, the keyboard as a type found it.
+/// The four recorded runs (2026-12-14) could not say whether Meituan showed a toast after the first +, nor what the
+/// screen did in the 0.5 s it was waited on. The capture publishes a picture only when the screen changed, at most
+/// four a second (CaptureOutput's throttle), so a step adds 3 to 8 pictures of ~60 KB.
+@MainActor final class FastFilm {
+    struct Shot { let at: Double; let jpeg: Data }
+    /// The most kept between two steps; past it the newest replaces the last, so both ends of a long wait stay.
+    static let most = 40
+    private var shots: [Shot] = [], last = 0.0, left = 0
+    private var watcher: Task<Void, Never>?
+
+    func start(_ screen: ScreenSource) {
+        stop()
+        last = screen.capturedAt
+        watcher = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if screen.capturedAt > self.last, let jpeg = screen.frame {
+                    self.last = screen.capturedAt
+                    if self.shots.count < Self.most { self.shots.append(Shot(at: self.last, jpeg: jpeg)) }
+                    else { self.shots[Self.most - 1] = Shot(at: self.last, jpeg: jpeg); self.left += 1 }
+                }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+        }
+    }
+
+    /// The pictures since the last take, oldest first, without the one captured at `except` (the step's own
+    /// picture, which the trace has), and how many were left out past `most`.
+    func take(except: Double = 0) -> (shots: [Shot], left: Int) {
+        defer { shots = []; left = 0 }
+        return (shots.filter { $0.at != except }, left)
+    }
+
+    func stop() {
+        watcher?.cancel()
+        watcher = nil
+    }
+
+    /// The pictures as the trace's files ("film-<ms>.jpg", ms since the run began) and their times for the row.
+    static func files(_ shots: [Shot], began: Double) -> (files: [(name: String, data: Data)], at: JValue) {
+        (shots.map { (String(format: "film-%06d.jpg", max(0, Int(($0.at - began) * 1000))), $0.jpeg) },
+         .arr(shots.map { .num((($0.at) * 1000).rounded() / 1000) }))
+    }
 }
 
 /// A JSON object as JSONSerialization reads and writes it.
@@ -55,6 +146,19 @@ extension AgentLoop {
                                + (numbered ? " (the screen is still read here, for the on-screen keyboard)" : "")
                        : numbered ? "fast: each screen goes as its numbered elements and a \(ScreenElements.longSide) px screenshot"
                                   : "fast: no element detector, so each screen goes as the full screenshot")
+        // the run as it can be told from another offline: its setup first, then every picture the screen showed
+        trace?.write(kind: "fast_run", m.setup(numbered: numbered, located: located).merging(["began": .num(began)]))
+        DebugLog.write("fast: " + PyJSON.dumps(.obj(m.setup(numbered: numbered, located: located)), ascii: false))
+        let film = FastFilm()
+        if m.film { film.start(screen) }
+        defer {  // however the run ends (done, the step limit, an error, Stop): what the screen showed last
+            film.stop()
+            let rest = film.take()
+            if !rest.shots.isEmpty {
+                let f = FastFilm.files(rest.shots, began: began)
+                trace?.write(kind: "fast_film", ["film_at": f.at, "left_out": .int(rest.left)], files: f.files)
+            }
+        }
         var pointer: CGPoint?  // where the last action left the mouse pointer, as a fraction of the screen
         // What the model said its last actions would show (the phone call's expect), restated with the next screen, and
         // what each earlier screen said (screenWords), to tell when actions change nothing (stuck). Why (2026-12-15,
@@ -73,6 +177,7 @@ extension AgentLoop {
             // detector, as a numbered list of its elements and a small screenshot (ScreenElements)
             let t0 = now()
             guard let jpeg = screen.frame, case let (w, h)? = Self.pixelSize(jpeg) else { throw BlindError() }
+            let lookedAt = screen.capturedAt  // when the screen showed this picture
             var elements: [ScreenElement] = [], space = (w, h)  // the pixels the model's x, y are in
             var parts: [FastJSON] = []
             var bytes = jpeg.count, screenFile: Data?
@@ -109,17 +214,31 @@ extension AgentLoop {
             let shot = now() - t0
             // 2. decide
             let t1 = now()
-            let (msg, server, wire) = try await Self.fastChat(m, messages: messages, tools: tools, image: bytes)
+            let (msg, server, wire, limits) = try await Self.fastChat(m, messages: messages, tools: tools, image: bytes)
             let think = (msg["reasoning"] as? String) ?? (msg["content"] as? String) ?? ""
             let model = now() - t1
             // the step as it can be replayed offline: the whole frame, how it was read, what went to the model and back
             var files: [(name: String, data: Data)] = [("request.json", wire.sent), ("response.json", wire.got)]
             if let screenFile { files.insert(("screen.json", screenFile), at: 0) }
-            trace?.write(jpeg, kind: "fast", ["step": .int(step), "server": .str(server)], files: files)
+            // with it the pictures since the last step's reply: that step's actions, its settle, and this step's look
+            // and model call (what the screen did after the model was sent it)
+            let reel = film.take(except: lookedAt), reelFiles = FastFilm.files(reel.shots, began: began)
+            files += reelFiles.files
+            let r3 = { (v: Double) in JValue.num((v * 1000).rounded() / 1000) }
+            trace?.write(jpeg, kind: "fast", ["step": .int(step), "server": .str(server), "limits": .str(limits),
+                                              "looked_at": r3(lookedAt), "asked_at": r3(t1), "answered_at": r3(t1 + model),
+                                              "shot_s": r3(shot), "model_s": r3(model), "read_early": .bool(early),
+                                              "expected": .str(expected), "stuck": .bool(stuck),
+                                              "elements": .int(elements.count), "image_bytes": .int(bytes),
+                                              "film_at": reelFiles.at, "film_left_out": .int(reel.left),
+                                              // the screen changing after the look: the model answered an older screen
+                                              "moved_after_look_s": .arr(FrameTimes.shared.since(lookedAt).map { r3($0 - lookedAt) })],
+                         files: files)
             messages.append(msg.filter { !($0.value is NSNull) })
             // 3. act
             let t2 = now()
             var acted = 0
+            var replies: [JValue] = [], spent: [JValue] = []  // each call's result as the model gets it; s per action
             var changing = 0  // of them, those that went out and were to change the screen (not a wait): for stuck
             let calls = msg["tool_calls"] as? [[String: Any]] ?? []
             if calls.isEmpty { messages.append(["role": "user", "content": "Use a tool: phone or done."]) }
@@ -147,6 +266,7 @@ extension AgentLoop {
                     var ended = now()  // when the last action went out
                     for (i, a) in actions.enumerated() {
                         let type = a["type"] as? String ?? "?"
+                        let began1 = now()
                         var on = (elements: elements, frame: (w, h))
                         // type taps the keys where they stand now: as the actions before it left them, or, when the
                         // screen the model saw had no keyboard, as the screen has become while the model answered. Why:
@@ -168,6 +288,7 @@ extension AgentLoop {
                                                               frame: on.frame, finder: finder, think: think,
                                                               shot: acted == 0 ? jpeg : nil)
                         ended = now()
+                        spent.append(.num(((ended - began1) * 100).rounded() / 100))
                         acted += 1
                         if let at { pointer = at }
                         // "sent", not "ok": whether it worked is for the next screen to show (expect)
@@ -191,11 +312,14 @@ extension AgentLoop {
                                  "reason": .str(String(think.prefix(300)))])
                     DebugLog.write(String(format: "fast: done in %.1f s, %d steps (shot %.1f, model %.1f, act %.1f, settle %.1f)",
                                           now() - began, step, totals.shot, totals.model, totals.act, totals.settle))
+                    trace?.write(kind: "fast_done", ["steps": .int(step), "seconds": r3(now() - began), "shot_s": r3(totals.shot),
+                                                     "model_s": r3(totals.model), "act_s": r3(totals.act), "settle_s": r3(totals.settle)])
                     return
                 default:
                     reply = "unknown tool"
                 }
                 messages.append(["role": "tool", "tool_call_id": id, "content": reply])
+                replies.append(.str(reply))
             }
             // the screen once it shows what the actions did (Screen Recording sends frames only when it changes)
             let sent = now()
@@ -210,6 +334,13 @@ extension AgentLoop {
             // when the screen last changed (the capture sends frames only then): the rest of `settle` was waiting
             let changed = acted > 0 && screen.capturedAt > sent ? String(format: ", last change at %.2f s", screen.capturedAt - sent) : ""
             totals.shot += shot; totals.model += model; totals.act += act; totals.settle += settle
+            // the step's end as numbers (the line below says the same in words, in debug.log only)
+            trace?.write(kind: "fast_end", ["step": .int(step), "acted": .int(acted), "replies": .arr(replies), "action_s": .arr(spent),
+                                            "sent_at": r3(sent), "act_s": r3(act), "settle_s": r3(settle),
+                                            // the wait ran under the moving screen's cap (StepWaits.movingCap), not to quiet
+                                            "settle_capped": .bool(StepWaits.moving || StepWaits.alwaysMoving),
+                                            "last_change_s": acted > 0 && screen.capturedAt > sent ? r3(screen.capturedAt - sent) : .null,
+                                            "changes_s": .arr(FrameTimes.shared.since(sent).map { r3($0 - sent) })])
             DebugLog.write(String(format: "fast step %d at %.1f s: shot %.2f s, model %.2f s (%@), act %.2f s, settle %.2f s%@, %d actions",
                                   step, now() - began, shot, model, server, act, settle, changed, acted))
         }
@@ -304,6 +435,12 @@ extension AgentLoop {
                     at = CGPoint(x: Double(p.x) / Double(frame.0), y: Double(p.y) / Double(frame.1))
                 }
                 step["typed"] = .str(letters)
+                // where it found each key (fractions): a wrong letter in the field is then the keys read wrong or a tap
+                // that missed, not a guess
+                trace?.write(kind: "fast_keys", ["typed": .str(letters), "keys_on_screen": .int(keys.count),
+                    "spots": .obj(JObject(Set(letters).sorted().map { c in
+                        (String(c), JValue.arr([.num((Double(keys[c]!.x) / Double(frame.0) * 1000).rounded() / 1000),
+                                                .num((Double(keys[c]!.y) / Double(frame.1) * 1000).rounded() / 1000)])) }))])
                 note = "tapped " + letters + (left.isEmpty ? "" : "; not typed: \"\(left)\", other keys: tap them")
             case "type":  // no element list (no detector): the board's keyboard, as the normal run types
                 let text = a["text"] as? String ?? ""
@@ -473,12 +610,12 @@ extension AgentLoop {
     /// never retried in a loop or reported as something else). Only a call that got no answer at all (the connection
     /// was lost or stayed silent) is sent once more, on a new connection (NetPool.renew: a pooled connection can go
     /// dead without a word); a second failure ends the run.
-    /// max_tokens is 1024, not 4000: Cerebras takes prompt + max_tokens off the minute's 150k tokens when a call
+    /// The token limit (FastModel.body) is 1024, not 4000: Cerebras takes prompt + max_tokens off the minute's 150k tokens when a call
     /// arrives (2026-12-16, its x-ratelimit-remaining-tokens-minute header: 4,000 less after a 20-token call), so a
     /// 3,500-token step cost 7,500 and 20 steps a minute were the limit, a 429 that ends the run. The longest answer
     /// in four runs was 486 tokens, thinking included.
     static func fastChat(_ m: FastModel, messages: [[String: Any]], tools: [[String: Any]],
-                         image: Int) async throws -> ([String: Any], String, (sent: Data, got: Data)) {
+                         image: Int) async throws -> ([String: Any], String, (sent: Data, got: Data), String) {
         var base = m.baseURL
         while base.hasSuffix("/") { base.removeLast() }
         guard let url = URL(string: base + "/chat/completions") else { throw FastError(message: "bad model URL: \(base)") }
@@ -486,9 +623,7 @@ extension AgentLoop {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(m.apiKey)", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = ["model": m.model, "messages": messages, "tools": tools, "tool_choice": "auto",
-                                   "max_tokens": 1024, "reasoning_effort": "low"]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = try JSONSerialization.data(withJSONObject: m.body(messages: messages, tools: tools))
         let limits = LLMClient.timeouts(baseURL: url, freeLine: false)
         var session = NetPool.session(request: limits.request, resource: limits.resource)
         let label = String(format: "fast %@ (image %.0f KB)", m.model, Double(image) / 1024)
@@ -510,7 +645,22 @@ extension AgentLoop {
               let choices = json["choices"] as? [[String: Any]], let msg = choices.first?["message"] as? [String: Any] else {
             throw FastError(message: "the model server sent no message")
         }
-        return (msg, serverSpend(json), (req.httpBody ?? Data(), data))
+        // which of Cloudflare's sites answered (cf-ray: "a6ab8fa8ed962081-IAD"): the wait for the first byte is mostly
+        // the way there (2026-12-14: 1.1 s on the phone, of it 0.2 s the server's; 0.35 s from a data center)
+        let edge = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "cf-ray")?.split(separator: "-").last
+        return (msg, serverSpend(json) + (edge.map { ", edge \($0)" } ?? ""), (req.httpBody ?? Data(), data),
+                limitsLeft(response as? HTTPURLResponse))
+    }
+
+    /// What the server says is left of its limits ("requests-minute 749, tokens-minute 147722, …"), from the
+    /// x-ratelimit-remaining-* headers (Cerebras and OpenAI both send them): how near a run came to a limit, and how
+    /// many more runs the day holds, without a run ending on it to find out.
+    static func limitsLeft(_ response: HTTPURLResponse?) -> String {
+        let prefix = "x-ratelimit-remaining-"
+        return (response?.allHeaderFields ?? [:]).compactMap { k, v -> String? in
+            guard let name = (k as? String)?.lowercased(), name.hasPrefix(prefix) else { return nil }
+            return "\(name.dropFirst(prefix.count)) \(v)"
+        }.sorted().joined(separator: ", ")
     }
 
     /// Tokens from `usage` and, from Cerebras, its own seconds (`time_info`): what the server spent of a call.
@@ -525,5 +675,28 @@ extension AgentLoop {
             parts.append(String(format: "server %.2f s (queue %.2f)", total, (t["queue_time"] as? NSNumber)?.doubleValue ?? 0))
         }
         return parts.isEmpty ? "no usage" : parts.joined(separator: ", ")
+    }
+}
+
+/// When the screen changed, as the capture saw it: the time of every frame it delivered, before the 0.25 s throttle
+/// that the published pictures go through (CaptureOutput). The step's "last change" is read off the published
+/// pictures, so it is a quarter of a second coarse; these say when the screen really went quiet after an action,
+/// which is what a shorter or longer wait after an action would have to be judged by, offline, before a run is
+/// spent on it. Times only; the last `keep` of them.
+final class FrameTimes: @unchecked Sendable {
+    static let shared = FrameTimes()
+    static let keep = 600
+    private let lock = NSLock()
+    private var times: [Double] = []
+
+    func add(_ t: Double) {
+        lock.lock(); defer { lock.unlock() }
+        times.append(t)
+        if times.count > Self.keep { times.removeFirst(times.count - Self.keep) }
+    }
+
+    func since(_ t: Double) -> [Double] {
+        lock.lock(); defer { lock.unlock() }
+        return times.filter { $0 > t }
     }
 }

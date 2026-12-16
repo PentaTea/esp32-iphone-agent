@@ -384,7 +384,9 @@ import UIKit
     }
 
     var extra: [String: Any] {
-        (try? JSONSerialization.jsonObject(with: Data(extraBody.utf8))) as? [String: Any] ?? [:]
+        var extra = (try? JSONSerialization.jsonObject(with: Data(extraBody.utf8))) as? [String: Any] ?? [:]
+        extra["fast_loop"] = nil  // the fast loop's own switches (FastModel), which no server takes
+        return extra
     }
 
     /// The free line builds the screen tree on Spark, unless Jev runs in the app (own TypeSafe key) and needs it here,

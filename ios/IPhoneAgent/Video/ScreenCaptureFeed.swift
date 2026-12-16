@@ -415,7 +415,10 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         let frame = Frame(pixels: pixels, screen: screen, turn: ScreenCaptureFeed.upright(stated),
                           capturedAt: valid ? wall + min(0, displayed - host) : 0)
         if geometryFolder != nil { observe(sample, info: info, frame: frame) }
-        if valid { throttle.submit(frame) }
+        if valid {
+            FrameTimes.shared.add(frame.capturedAt)  // every change, not only the pictures the throttle lets through
+            throttle.submit(frame)
+        }
     }
 
     private func convert(_ frame: Frame) {

@@ -40,4 +40,51 @@ import XCTest
         XCTAssertFalse(AgentLoop.stuck(results, recent: [before][...]))
         XCTAssertFalse(AgentLoop.stuck([], recent: [[]][...]), "a screen with no text (no detector) is never stuck")
     }
+
+    /// One build, several brains: the endpoint picked in Settings › Model brings its token parameter and extra body
+    /// into the fast loop's calls, and the extra body's "fast_loop" object stays here as the run's own switches.
+    func testTheEndpointsTokenParameterAndExtraBodyGoIntoTheCall() throws {
+        let plain = FastModel(baseURL: "https://api.cerebras.ai/v1", apiKey: "k", model: "inkling-2-small")
+        var body = plain.body(messages: [], tools: [])
+        XCTAssertEqual(body["max_tokens"] as? Int, 1024)
+        XCTAssertEqual(body["reasoning_effort"] as? String, "low")
+        XCTAssertEqual(body.count, 6, "as before: model, messages, tools, tool_choice, max_tokens, reasoning_effort")
+        XCTAssertTrue(plain.film)
+
+        let terra = FastModel(baseURL: "https://api.openai.com/v1", apiKey: "k", model: "gpt-6.1-terra", tokenParam: "max_completion_tokens",
+                              extraBody: #"{"reasoning_effort": "none", "service_tier": "fast", "fast_loop": {"label": "terra"}}"#)
+        body = terra.body(messages: [], tools: [])
+        XCTAssertEqual(body["max_completion_tokens"] as? Int, 1024)
+        XCTAssertNil(body["max_tokens"], "gpt-6.1-terra refuses max_tokens")
+        XCTAssertEqual(body["reasoning_effort"] as? String, "none", "and function tools with any other effort")
+        XCTAssertEqual(body["service_tier"] as? String, "fast")
+        XCTAssertNil(body["fast_loop"], "the run's own switches are not sent")
+        let setup = terra.setup(numbered: true, located: false)
+        XCTAssertEqual(setup["label"]?.str, "terra")
+        XCTAssertEqual(setup["host"]?.str, "api.openai.com")
+        XCTAssertEqual(setup["taps"]?.str, "numbered")
+        XCTAssertFalse(PyJSON.dumps(.obj(setup)).contains("\"k\""), "never the key")
+
+        XCTAssertNil(FastModel(baseURL: "", apiKey: "", model: "", extraBody: #"{"reasoning_effort": null}"#)
+            .body(messages: [], tools: [])["reasoning_effort"], "a null leaves the field out")
+        let odd = FastModel(baseURL: "", apiKey: "", model: "", tokenParam: "auto", extraBody: "not json")
+        XCTAssertEqual(odd.body(messages: [], tools: []).count, 6, "an extra body that is not JSON changes nothing")
+        XCTAssertFalse(FastModel(baseURL: "", apiKey: "", model: "", extraBody: #"{"fast_loop": {"film": false}}"#).film)
+    }
+
+    func testTheServersLimitsAreReadFromItsHeaders() throws {
+        let r = try XCTUnwrap(HTTPURLResponse(url: XCTUnwrap(URL(string: "https://api.cerebras.ai")), statusCode: 200, httpVersion: nil,
+                                              headerFields: ["x-ratelimit-remaining-tokens-minute": "147722", "Content-Type": "application/json",
+                                                             "X-RateLimit-Remaining-Requests-Day": "1079999", "x-ratelimit-limit-tokens-minute": "150000"]))
+        XCTAssertEqual(AgentLoop.limitsLeft(r), "requests-day 1079999, tokens-minute 147722")
+        XCTAssertEqual(AgentLoop.limitsLeft(nil), "")
+    }
+
+    func testTheFilmKeepsWhatPassedBetweenTwoStepsButNotAStepsOwnPicture() {
+        let a = FastFilm.files([.init(at: 100.25, jpeg: Data([1])), .init(at: 101.5, jpeg: Data([2]))], began: 100)
+        XCTAssertEqual(a.files.map(\.name), ["film-000250.jpg", "film-001500.jpg"])
+        XCTAssertEqual(a.at, .arr([.num(100.25), .num(101.5)]))
+        FrameTimes.shared.add(5); FrameTimes.shared.add(7)
+        XCTAssertEqual(FrameTimes.shared.since(6), [7])
+    }
 }
