@@ -120,6 +120,7 @@ extension AgentLoop {
             // 3. act
             let t2 = now()
             var acted = 0
+            var changing = 0  // of them, those that went out and were to change the screen (not a wait): for stuck
             let calls = msg["tool_calls"] as? [[String: Any]] ?? []
             if calls.isEmpty { messages.append(["role": "user", "content": "Use a tool: phone or done."]) }
             expected = ""
@@ -147,10 +148,21 @@ extension AgentLoop {
                     for (i, a) in actions.enumerated() {
                         let type = a["type"] as? String ?? "?"
                         var on = (elements: elements, frame: (w, h))
-                        if type == "type", acted > 0, !elements.isEmpty {  // the keys as the actions before it left them
-                            await screen.afterAction(since: ended, ignoring: [], busy: [])
-                            if let f = screen.frame, let size = Self.pixelSize(f), let image = ScreenElements.image(f),
-                               let r = await ScreenElements.read(image, pointer: pointer) { on = (r.elements, size) }
+                        // type taps the keys where they stand now: as the actions before it left them, or, when the
+                        // screen the model saw had no keyboard, as the screen has become while the model answered. Why:
+                        // on Meituan (2026-12-14, step 8) the search page was sent 0.8 s after the tap that opened it,
+                        // its keyboard still on the way; type was refused on that picture with "tap the text field
+                        // first" though the keyboard had been up for a second, and the model spent 4 steps tapping a
+                        // field that already had the cursor (a paste menu came up).
+                        if type == "type", !elements.isEmpty {
+                            let noKeys = acted == 0 && ScreenKeyboard.keys(elements, width: Double(w), height: Double(h)).isEmpty
+                            if acted > 0 { await screen.afterAction(since: ended, ignoring: [], busy: []) }
+                            else if noKeys { await screen.settled() }
+                            if acted > 0 || noKeys && screen.frame != jpeg, let f = screen.frame, let size = Self.pixelSize(f),
+                               let image = ScreenElements.image(f), let r = await ScreenElements.read(image, pointer: pointer) {
+                                on = (r.elements, size)
+                                if acted == 0 { DebugLog.write("fast step \(step): no keyboard on the screen the model saw; type looks at the screen as it is now") }
+                            }
                         }
                         let (ok, out, at) = try await fastAct(a, phone: phone, w: space.0, h: space.1, elements: on.elements,
                                                               frame: on.frame, finder: finder, think: think,
@@ -161,6 +173,7 @@ extension AgentLoop {
                         // "sent", not "ok": whether it worked is for the next screen to show (expect)
                         outs.append("\(type): \(ok ? "sent" : "FAILED")" + (out.isEmpty ? "" : " (\(out))"))
                         if !ok { break }
+                        if type != "wait" { changing += 1 }
                         // after typing the model looks first: at what went in and, on a Chinese keyboard, its candidates;
                         // after an open at the new screen (the numbers in the rest of the call were the old screen's)
                         if type == "type" && !elements.isEmpty || type == "open", i < actions.count - 1 {
@@ -169,6 +182,10 @@ extension AgentLoop {
                         }
                     }
                     reply = outs.isEmpty ? "no actions" : outs.joined(separator: "; ")
+                case "done" where acted > 0:
+                    // done in the same answer as actions: nobody has seen what they did (the rule is to finish on a
+                    // screen that shows the task finished)
+                    reply = "not finished yet: look at the screen your actions left first, then call done if it shows the task finished"
                 case "done":
                     record(nil, ["action": .str("done"), "answer": .str(args["result"] as? String ?? ""),
                                  "reason": .str(String(think.prefix(300)))])
@@ -186,7 +203,9 @@ extension AgentLoop {
                 if numbered { ahead.follow(screen, pointer: pointer) }
                 await screen.afterAction(since: sent, ignoring: [], busy: [])
             }
-            movedLast = acted > 0
+            // a wait that changed nothing, or an action that was refused (its result says so), is not "your actions
+            // changed nothing, try another way": after a wait on a page still loading that note sends the model away
+            movedLast = changing > 0
             let act = sent - t2, settle = now() - sent
             // when the screen last changed (the capture sends frames only then): the rest of `settle` was waiting
             let changed = acted > 0 && screen.capturedAt > sent ? String(format: ", last change at %.2f s", screen.capturedAt - sent) : ""
@@ -209,7 +228,9 @@ extension AgentLoop {
         var step: JObject = ["action": .str(type), "reason": .str(String(think.prefix(300)))]
         var note = ""
         // where a tap or long press goes: where Locate finds the named target (nil: not on screen), the named
-        // element's center, else x, y
+        // element's center, else x, y; nil too when the action says none of them (x and y read as 0, 0, the screen's
+        // top-left corner, and the tap was reported as sent)
+        let xy: (Double, Double)? = a["x"] is NSNumber && a["y"] is NSNumber ? (fx("x"), fy("y")) : nil
         func spot() async throws -> (Double, Double)? {
             if let finder, let target = a["target"] as? String, !target.isEmpty {
                 let t = now()
@@ -222,10 +243,13 @@ extension AgentLoop {
                 note = "on \"\(target)\""
                 return (Double(p.x), Double(p.y))
             }
-            guard let n = (a["box"] as? NSNumber)?.intValue else { return (fx("x"), fy("y")) }
+            guard let n = (a["box"] as? NSNumber)?.intValue else {
+                if xy == nil { note = elements.isEmpty ? "say where: x and y" : "say where: an element's number (box), or x and y" }
+                return xy
+            }
             guard let e = elements.first(where: { $0.id == n }) else {
-                note = "there is no element \(n); went to x, y"
-                return (fx("x"), fy("y"))
+                note = xy == nil ? "there is no element \(n) on this screen" : "there is no element \(n); went to x, y"
+                return xy
             }
             step["box"] = .int(n)
             note = "on \(n)" + (e.text.isEmpty ? "" : " \(e.text)")
@@ -244,7 +268,7 @@ extension AgentLoop {
                     return (false, why, nil)
                 }
                 guard let (x, y) = try await spot() else {
-                    let why = "not on screen: \(a["target"] as? String ?? "")"
+                    let why = note.isEmpty ? "not on screen: \(a["target"] as? String ?? "")" : note
                     step["result"] = .str(why)
                     record(shot, step)
                     return (false, why, nil)
@@ -253,6 +277,9 @@ extension AgentLoop {
                 if type == "tap" { try await phone.tap(x, y, aim: false) } else { try await phone.longPress(x, y) }
                 at = CGPoint(x: x, y: y)
             case "swipe":
+                guard xy != nil, a["x2"] is NSNumber, a["y2"] is NSNumber else {
+                    return (false, "swipe needs x, y (from) and x2, y2 (to)", nil)
+                }
                 try await phone.swipe(fx("x"), fy("y"), fx("x2"), fy("y2"), hold: !(a["flick"] as? Bool ?? false))
                 at = CGPoint(x: fx("x2"), y: fy("y2"))
             case "switcher":  // a slow drag up from the home bar that rests mid-screen opens the App Switcher
@@ -301,7 +328,7 @@ extension AgentLoop {
                 if r == .shown { return (true, "Spotlight is up with \(app) typed: tap the app itself (its icon), not a web search", nil) }
                 return ([.opened, .already, .unchecked].contains(r), r.rawValue, nil)
             case "wait":
-                let ms = min(a["ms"] as? Int ?? 500, 5000)
+                let ms = max(0, min((a["ms"] as? NSNumber)?.intValue ?? 500, 5000))
                 try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
             default:
                 return (false, "unknown action type \(type)", nil)
@@ -392,7 +419,7 @@ extension AgentLoop {
             "app": string("for open: the app's name as on the Home Screen"),
             "flick": ["type": "boolean", "description": "for swipe: let go while still moving"] as FastJSON,
             "keys": string("for key: e.g. enter, esc, backspace, cmd+a"),
-            "ms": ["type": "integer"] as FastJSON]
+            "ms": ["type": "integer", "description": "for wait: milliseconds, at most 5000"] as FastJSON]
         if located {
             fields["target"] = string("for tap and longpress: the one thing to tap, by its text or its look and where it is")
         } else if numbered {
@@ -443,23 +470,37 @@ extension AgentLoop {
     /// went (for the trace). Sent over the run's pool, whose connection to the
     /// model's host the run's start opened (LLMClient.warm, NetPool); the network side is logged as "net: fast …"
     /// (upload, new or reused connection, first byte). A server error ends the run with its message (CLAUDE.md:
-    /// never retried in a loop or reported as something else).
+    /// never retried in a loop or reported as something else). Only a call that got no answer at all (the connection
+    /// was lost or stayed silent) is sent once more, on a new connection (NetPool.renew: a pooled connection can go
+    /// dead without a word); a second failure ends the run.
+    /// max_tokens is 1024, not 4000: Cerebras takes prompt + max_tokens off the minute's 150k tokens when a call
+    /// arrives (2026-12-16, its x-ratelimit-remaining-tokens-minute header: 4,000 less after a 20-token call), so a
+    /// 3,500-token step cost 7,500 and 20 steps a minute were the limit, a 429 that ends the run. The longest answer
+    /// in four runs was 486 tokens, thinking included.
     static func fastChat(_ m: FastModel, messages: [[String: Any]], tools: [[String: Any]],
                          image: Int) async throws -> ([String: Any], String, (sent: Data, got: Data)) {
         var base = m.baseURL
         while base.hasSuffix("/") { base.removeLast() }
         guard let url = URL(string: base + "/chat/completions") else { throw FastError(message: "bad model URL: \(base)") }
-        var req = URLRequest(url: url, timeoutInterval: 30)
+        var req = URLRequest(url: url, timeoutInterval: 15)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(m.apiKey)", forHTTPHeaderField: "Authorization")
         let body: [String: Any] = ["model": m.model, "messages": messages, "tools": tools, "tool_choice": "auto",
-                                   "max_tokens": 4000, "reasoning_effort": "low"]
+                                   "max_tokens": 1024, "reasoning_effort": "low"]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let limits = LLMClient.timeouts(baseURL: url, freeLine: false)
-        let session = NetPool.session(request: limits.request, resource: limits.resource)
+        var session = NetPool.session(request: limits.request, resource: limits.resource)
         let label = String(format: "fast %@ (image %.0f KB)", m.model, Double(image) / 1024)
-        let (data, response) = try await session.data(for: req, delegate: NetTimings(label: label))
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req, delegate: NetTimings(label: label))
+        } catch let error as URLError where error.code != .cancelled && !Task.isCancelled {
+            DebugLog.write("fast: no answer from the model server (\(error.localizedDescription)); once more on a new connection")
+            NetPool.renew(session)
+            session = NetPool.session(request: limits.request, resource: limits.resource)
+            (data, response) = try await session.data(for: req, delegate: NetTimings(label: label + ", second try"))
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             let text = String(data: data, encoding: .utf8).map { String($0.prefix(300)) } ?? ""
