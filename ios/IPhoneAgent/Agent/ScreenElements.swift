@@ -177,29 +177,38 @@ enum ScreenElements {
     }
 }
 
-/// Reads each new frame while an action's result settles, one at a time, so that by the time the screen stands still
-/// its read (the detector and Vision, run together) is usually done: the read overlaps the settle wait's quiet 0.5 s
-/// (VideoFeed.settled) instead of following it. Only a read of the very frame the step looks at is used.
+/// Reads the newest frame while an action's result settles, so that when the step looks, the read of the frame it
+/// looks at (the detector and Vision, run together) is already under way. Only a read of that very frame is used.
+/// A frame that a newer one replaced shows a screen that is gone: its read is cancelled (Vision stops: UITreeOCR.lines)
+/// and the newer frame's starts at once. Why (2026-12-14, 4 runs, 51 screens): reads ran one after another, the
+/// capture sends 4 frames a second while a result settles and a read took 0.26-1.28 s, so the frame the step looked
+/// at was mostly not the one being read: 12 screens of 51 came from here; the other 39 were read again from the
+/// start, beside a read nobody wanted (0.72 s a read, median; 0.55 s for the 12).
 @MainActor final class ReadAhead {
     typealias Read = ScreenRead
     private var reading: (frame: Data, task: Task<Read?, Never>)?
     private var follower: Task<Void, Never>?
+    /// The frames that came since `follow`, oldest first (the last `kept`): seconds after it, and the picture. For the
+    /// log and the trace: when a result's screen stops changing is what the wait after an action has to be set by.
+    private(set) var frames: [(at: Double, jpeg: Data)] = []
+    static let kept = 8
 
     /// Read the frames `screen` shows from now on, not the one it shows now (the action's result is not on it yet).
     /// `pointer`: where the action left the mouse pointer (ScreenElements.read).
     func follow(_ screen: ScreenSource, pointer: CGPoint?) {
         stop()
-        let before = screen.frame
+        drop()
+        frames = []
+        let before = screen.frame, began = now()
         follower = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 if let jpeg = screen.frame, jpeg != before, jpeg != self.reading?.frame, let image = ScreenElements.image(jpeg) {
-                    let task = Task.detached(priority: .userInitiated) { await ScreenElements.read(image, pointer: pointer) }
-                    self.reading = (jpeg, task)
-                    _ = await task.value
-                } else {
-                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    self.reading?.task.cancel()
+                    self.reading = (jpeg, Task.detached(priority: .userInitiated) { await ScreenElements.read(image, pointer: pointer) })
+                    self.frames = Array((self.frames + [(now() - began, jpeg)]).suffix(Self.kept))
                 }
+                try? await Task.sleep(nanoseconds: 30_000_000)
             }
         }
     }
@@ -207,14 +216,20 @@ enum ScreenElements {
     /// The read of `jpeg` if one was started for it, once it is done; nil if none was. Reading stops.
     func take(_ jpeg: Data) async -> Read? {
         stop()
-        defer { reading = nil }
-        guard let r = reading, r.frame == jpeg else { return nil }
+        guard let r = reading, r.frame == jpeg else { drop(); return nil }
+        reading = nil
         return await r.task.value
     }
 
     func stop() {
         follower?.cancel()
         follower = nil
+    }
+
+    /// Give up the read under way: its frame is not the one wanted.
+    private func drop() {
+        reading?.task.cancel()
+        reading = nil
     }
 }
 
